@@ -1,7 +1,7 @@
 // src/store/hooks/useTradeActions.ts
 "use client";
 
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import {
   INITIAL_CUSTOMERS,
   INITIAL_SUPPLIERS,
@@ -57,6 +57,20 @@ export function useTradeActions({
   const [customers, setCustomers] = useState<MockCustomer[]>(INITIAL_CUSTOMERS);
   const [suppliers, setSuppliers] = useState<MockSupplier[]>(INITIAL_SUPPLIERS);
   const [transactions, setTransactions] = useState<ExtendedTransaction[]>(SEEDED_TRANSACTIONS);
+
+  // Memulihkan state pelanggan, pemasok, dan transaksi dari localStorage atau Reset Data Demo
+  const hydrateTrade = useCallback(
+    (
+      nextCustomers: MockCustomer[],
+      nextSuppliers: MockSupplier[],
+      nextTransactions: ExtendedTransaction[]
+    ) => {
+      setCustomers(nextCustomers);
+      setSuppliers(nextSuppliers);
+      setTransactions(nextTransactions);
+    },
+    []
+  );
 
   const recordSale = (input: NewSaleInput) => {
     if (input.items.length === 0) throw new Error("Keranjang penjualan masih kosong.");
@@ -389,5 +403,6 @@ export function useTradeActions({
     settlePayable,
     addCustomer,
     addSupplier,
+    hydrateTrade,
   };
 }

@@ -9,18 +9,22 @@ export const USER_ROLES: readonly UserRole[] = [
   "STAF",
 ] as const;
 
-export type AppModuleKey =
-  | "dashboard"
-  | "pos"
-  | "sales"
-  | "inventory"
-  | "finance"
-  | "suppliers"
-  | "customers"
-  | "reports"
-  | "users"
-  | "settings"
-  | "ai-assistant";
+export const APP_MODULE_KEYS = [
+  "dashboard",
+  "ai-assistant",
+  "pos",
+  "inventory",
+  "finance",
+  "suppliers",
+  "customers",
+  "reports",
+  "users",
+  "settings",
+] as const;
+
+export type AppModuleKey = (typeof APP_MODULE_KEYS)[number];
+
+export type LegacyModuleAlias = "sales" | "overview";
 
 export type UppercaseAppModule =
   | "DASHBOARD"
@@ -35,8 +39,8 @@ export type UppercaseAppModule =
   | "USERS"
   | "SETTINGS";
 
-/** Mendukung penulisan module huruf kapital (NAV_ITEMS lama) maupun huruf kecil */
-export type AppModule = UppercaseAppModule | AppModuleKey | "overview";
+/** Mendukung penulisan module huruf kapital, alias lama ("sales"/"overview"), maupun AppModuleKey */
+export type AppModule = UppercaseAppModule | AppModuleKey | LegacyModuleAlias;
 
 export type NavSection = "UTAMA" | "OPERASIONAL" | "MANAJEMEN" | "SISTEM";
 
@@ -70,6 +74,52 @@ export interface RoleMetadata {
   restrictions: readonly string[];
 }
 
+export interface PosPermissionSet {
+  /** Memproses transaksi penjualan Lunas maupun Tempo */
+  canCheckout: boolean;
+  /** Memberikan potongan harga/diskon manual (Rp) di kasir */
+  canApplyManualDiscount: boolean;
+  /** Mengubah status aktif/nonaktif PPN per transaksi */
+  canOverrideTaxToggle: boolean;
+  /** Melihat nilai HPP modal (WAC) pada riwayat transaksi POS */
+  canSeeHppMargin: boolean;
+  /** Membatalkan faktur (Void) dan mengembalikan stok ke gudang */
+  canVoidInvoice: boolean;
+}
+
+export type PosAction = keyof PosPermissionSet;
+
+export const POS_ROLE_PERMISSIONS: Record<UserRole, PosPermissionSet> = {
+  OWNER: {
+    canCheckout: true,
+    canApplyManualDiscount: true,
+    canOverrideTaxToggle: true,
+    canSeeHppMargin: true,
+    canVoidInvoice: true,
+  },
+  ADMIN: {
+    canCheckout: true,
+    canApplyManualDiscount: true,
+    canOverrideTaxToggle: true,
+    canSeeHppMargin: true,
+    canVoidInvoice: true,
+  },
+  MANAGER: {
+    canCheckout: true,
+    canApplyManualDiscount: true,
+    canOverrideTaxToggle: true,
+    canSeeHppMargin: true,
+    canVoidInvoice: true,
+  },
+  STAF: {
+    canCheckout: true,
+    canApplyManualDiscount: false,
+    canOverrideTaxToggle: false,
+    canSeeHppMargin: false,
+    canVoidInvoice: false,
+  },
+};
+
 export const ROLE_METADATA: Record<UserRole, RoleMetadata> = {
   OWNER: {
     role: "OWNER",
@@ -81,7 +131,6 @@ export const ROLE_METADATA: Record<UserRole, RoleMetadata> = {
       "dashboard",
       "ai-assistant",
       "pos",
-      "sales",
       "inventory",
       "finance",
       "suppliers",
@@ -92,7 +141,7 @@ export const ROLE_METADATA: Record<UserRole, RoleMetadata> = {
     ],
     capabilities: [
       "Lihat Laba Bersih, OPEX & Arus Kas Pusat",
-      "Void Faktur POS & Pelunasan Piutang/Utang",
+      "Kontrol Penuh Kasir POS (Diskon, Pajak & Void Faktur)",
       "Kelola Semua Akun User & Tarif Pajak PPN",
       "Ekspor Laporan Keuangan & Eksekusi Aksi AI",
     ],
@@ -108,7 +157,6 @@ export const ROLE_METADATA: Record<UserRole, RoleMetadata> = {
       "dashboard",
       "ai-assistant",
       "pos",
-      "sales",
       "inventory",
       "finance",
       "suppliers",
@@ -119,25 +167,23 @@ export const ROLE_METADATA: Record<UserRole, RoleMetadata> = {
     ],
     capabilities: [
       "Catat Jurnal Kas Masuk/Keluar & Pelunasan Tempo",
-      "Lihat Laporan Laba Rugi, PPN & Valuasi Stok",
+      "Kontrol Penuh Kasir POS (Diskon, Pajak & Void Faktur)",
       "Kelola Akun Manager & Staf",
       "Ubah Profil Toko & Kop Struk Faktur",
     ],
-    restrictions: [
-      "Akun Owner/Admin & Tarif Pajak PPN terkunci",
-    ],
+    restrictions: ["Akun Owner/Admin & Tarif Pajak PPN terkunci"],
   },
   MANAGER: {
     role: "MANAGER",
     label: "Manager Toko & Gudang",
     shortTitle: "Manager",
-    authoritySummary: "Supervisi POS, restock PO (HPP WAC), stock opname & performa SKU",
+    authoritySummary:
+      "Supervisi POS, restock PO (HPP WAC), stock opname & performa SKU",
     basePath: "/manager",
     allowedModules: [
       "dashboard",
       "ai-assistant",
       "pos",
-      "sales",
       "inventory",
       "suppliers",
       "customers",
@@ -145,42 +191,40 @@ export const ROLE_METADATA: Record<UserRole, RoleMetadata> = {
       "users",
     ],
     capabilities: [
+      "Supervisi Kasir POS (Diskon, Pajak, HPP & Void Faktur)",
       "Input Restock PO & Hitung Ulang HPP WAC",
       "Eksekusi Stock Opname & Tambah SKU Baru",
       "Pantau Omzet Kotor, Performa SKU & Piutang",
-      "Lihat Daftar Tim Operasional (Baca-Saja)",
     ],
-    restrictions: [
-      "Laba Bersih, OPEX, Kas Pusat & Settings dibatasi",
-    ],
+    restrictions: ["Laba Bersih, OPEX, Kas Pusat & Settings dibatasi"],
   },
   STAF: {
     role: "STAF",
     label: "Staf Kasir & Gudang",
     shortTitle: "Staf",
-    authoritySummary: "Transaksi kasir POS harian, penerimaan barang & kontak pelanggan",
+    authoritySummary:
+      "Transaksi kasir POS harian, penerimaan barang & kontak pelanggan",
     basePath: "/staf",
     allowedModules: [
       "dashboard",
       "ai-assistant",
       "pos",
-      "sales",
       "inventory",
       "customers",
     ],
     capabilities: [
-      "Buat Transaksi Penjualan Kasir (POS)",
+      "Buat Transaksi Penjualan Kasir POS (Lunas & Tempo)",
       "Catat Penerimaan Fisik Barang Masuk Gudang",
       "Cari & Daftarkan Kontak Pelanggan Baru",
       "Tanya Panduan Operasional ke AI Assistant",
     ],
     restrictions: [
-      "HPP Modal, Laba Rugi, Kas & Pembelian PO disembunyikan",
+      "Diskon manual, ubah PPN, Void faktur & HPP modal dibatasi",
     ],
   },
 };
 
-const ALL_MODULE_DEFINITIONS: readonly Omit<NavMenuItem, "href">[] = [
+export const MODULE_DEFINITIONS: readonly Omit<NavMenuItem, "href">[] = [
   {
     key: "dashboard",
     label: "Ringkasan Bisnis",
@@ -199,6 +243,7 @@ const ALL_MODULE_DEFINITIONS: readonly Omit<NavMenuItem, "href">[] = [
     label: "Kasir & Penjualan (POS)",
     icon: "ShoppingCart",
     section: "OPERASIONAL",
+    badge: "POS",
   },
   {
     key: "inventory",
@@ -244,9 +289,11 @@ const ALL_MODULE_DEFINITIONS: readonly Omit<NavMenuItem, "href">[] = [
   },
 ];
 
+const VALID_MODULE_SET = new Set<AppModuleKey>(APP_MODULE_KEYS);
+
 function buildNavItemsForRole(role: UserRole): NavMenuItem[] {
   const meta = ROLE_METADATA[role];
-  return ALL_MODULE_DEFINITIONS.filter((item) =>
+  return MODULE_DEFINITIONS.filter((item) =>
     meta.allowedModules.includes(item.key)
   ).map((item) => ({
     ...item,
@@ -261,14 +308,47 @@ export const NAV_MENUS_BY_ROLE: Record<UserRole, NavMenuItem[]> = {
   STAF: buildNavItemsForRole("STAF"),
 };
 
+/** Type guard runtime untuk memvalidasi input role (misalnya dari payload API atau URL) */
+export function isUserRole(value: unknown): value is UserRole {
+  return (
+    typeof value === "string" &&
+    (USER_ROLES as readonly string[]).includes(value.trim().toUpperCase())
+  );
+}
+
+/** Mengambil set izin granular kasir POS berdasarkan peran */
+export function getPosPermissions(role: UserRole): PosPermissionSet {
+  return POS_ROLE_PERMISSIONS[role];
+}
+
+/** Memeriksa apakah peran tertentu diizinkan melakukan aksi spesifik di modul POS */
+export function canPerformPosAction(role: UserRole, action: PosAction): boolean {
+  return POS_ROLE_PERMISSIONS[role][action];
+}
+
+/** Memeriksa apakah peran berhak melihat harga modal (HPP WAC) & margin laba */
+export function canViewCostAndProfit(role: UserRole): boolean {
+  return role !== "STAF";
+}
+
+/** Mengambil label tampilan modul berdasarkan AppModuleKey */
+export function getModuleLabel(module: AppModule): string {
+  const key = normalizeModuleKey(module);
+  return (
+    MODULE_DEFINITIONS.find((m) => m.key === key)?.label ?? "Ringkasan Bisnis"
+  );
+}
+
 /**
  * Menormalisasi nama modul (baik "AI_ASSISTANT", "SALES", maupun "ai-assistant") ke AppModuleKey.
  */
-function normalizeModuleKey(module: AppModule): AppModuleKey {
-  const normalized = String(module).toLowerCase().replace(/_/g, "-");
+export function normalizeModuleKey(module: AppModule): AppModuleKey {
+  const normalized = String(module).trim().toLowerCase().replace(/_/g, "-");
   if (normalized === "overview") return "dashboard";
   if (normalized === "sales") return "pos";
-  return normalized as AppModuleKey;
+  return VALID_MODULE_SET.has(normalized as AppModuleKey)
+    ? (normalized as AppModuleKey)
+    : "dashboard";
 }
 
 /**
@@ -283,19 +363,23 @@ export function resolveRoleFromPath(pathname: string): UserRole | null {
   const normalized = pathname.toLowerCase().trim();
   if (normalized === "/owner" || normalized.startsWith("/owner/")) return "OWNER";
   if (normalized === "/admin" || normalized.startsWith("/admin/")) return "ADMIN";
-  if (normalized === "/manager" || normalized.startsWith("/manager/")) return "MANAGER";
+  if (normalized === "/manager" || normalized.startsWith("/manager/")) {
+    return "MANAGER";
+  }
   if (normalized === "/staf" || normalized.startsWith("/staf/")) return "STAF";
   return null;
 }
 
 export function extractModuleFromPath(pathname: string): AppModuleKey {
   const segments = pathname.split("/").filter(Boolean);
-  const subSegment = segments[1] as AppModuleKey | undefined;
-  if (!subSegment) return "dashboard";
-  if (subSegment === "sales") return "pos";
+  const rawSubSegment = segments[1]?.toLowerCase().trim();
 
-  const validKeys = ALL_MODULE_DEFINITIONS.map((m) => m.key);
-  return validKeys.includes(subSegment) ? subSegment : "dashboard";
+  if (!rawSubSegment || rawSubSegment === "overview") return "dashboard";
+  if (rawSubSegment === "sales") return "pos";
+
+  return VALID_MODULE_SET.has(rawSubSegment as AppModuleKey)
+    ? (rawSubSegment as AppModuleKey)
+    : "dashboard";
 }
 
 export function canAccessPath(role: UserRole, pathname: string): boolean {

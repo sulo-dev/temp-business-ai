@@ -1,7 +1,7 @@
 // src/components/layout/Sidebar.tsx
 "use client";
 
-import React from "react";
+import React, { useMemo } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -20,10 +20,12 @@ import {
   ShieldCheck,
   CheckCircle2,
   Lock,
+  ArrowUpRight,
 } from "lucide-react";
 import {
   NAV_MENUS_BY_ROLE,
   ROLE_METADATA,
+  resolveRoleFromPath,
   type NavMenuItem,
   type NavSection,
 } from "@/lib/rbac";
@@ -33,6 +35,11 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
+
+type SidebarNavItem = Pick<
+  NavMenuItem,
+  "key" | "label" | "href" | "icon" | "section" | "badge"
+>;
 
 const ICON_MAP: Record<
   NavMenuItem["icon"],
@@ -59,12 +66,52 @@ const SECTION_ORDER: readonly NavSection[] = [
 
 export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
   const pathname = usePathname();
-  const { activeRole, settings } = useBusinessStore();
+  const { activeRole, settings, products } = useBusinessStore();
 
-  const navItems = NAV_MENUS_BY_ROLE[activeRole];
-  const roleMeta = ROLE_METADATA[activeRole];
+  // Prioritaskan peran dari URL aktif agar link /pos selalu sesuai workspace yang dibuka
+  const effectiveRole = resolveRoleFromPath(pathname) ?? activeRole;
+  const roleMeta = ROLE_METADATA[effectiveRole];
+  const posHref = `${roleMeta.basePath}/pos`;
+  const isPosActive = pathname === posHref || pathname.startsWith(`${posHref}/`);
 
-  const isRouteActive = (item: NavMenuItem): boolean => {
+  const activeSkuCount = useMemo(
+    () => products.filter((p) => p.status === "ACTIVE").length,
+    [products]
+  );
+
+  const navItems: SidebarNavItem[] = useMemo(() => {
+    const baseItems: SidebarNavItem[] = [
+      ...(NAV_MENUS_BY_ROLE[effectiveRole] ?? []),
+    ];
+    const hasPosMenu = baseItems.some(
+      (item) => item.key === "pos" || item.href === posHref
+    );
+
+    if (!hasPosMenu) {
+      const posMenuItem: SidebarNavItem = {
+        key: "pos",
+        label: "Kasir & Penjualan (POS)",
+        href: posHref,
+        icon: "ShoppingCart",
+        section: "OPERASIONAL",
+        badge: "POS",
+      };
+
+      const firstOperationalIdx = baseItems.findIndex(
+        (item) => item.section === "OPERASIONAL"
+      );
+
+      if (firstOperationalIdx >= 0) {
+        baseItems.splice(firstOperationalIdx, 0, posMenuItem);
+      } else {
+        baseItems.push(posMenuItem);
+      }
+    }
+
+    return baseItems;
+  }, [effectiveRole, posHref]);
+
+  const isRouteActive = (item: SidebarNavItem): boolean => {
     if (item.key === "dashboard") {
       return pathname === item.href;
     }
@@ -75,7 +122,7 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
     <div className="flex h-full flex-col justify-between overflow-y-auto border-r border-sulo-navy/10 bg-white/85 px-4 py-5 backdrop-blur-xl">
       <div>
         {/* Brand Header */}
-        <div className="flex items-center justify-between gap-2 px-1 pb-5">
+        <div className="flex items-center justify-between gap-2 px-1 pb-4">
           <Link
             href={roleMeta.basePath}
             onClick={onCloseMobile}
@@ -104,10 +151,34 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
           </button>
         </div>
 
+        {/* Tombol Akses Cepat Kasir POS */}
+        <div className="mb-4">
+          <Link
+            href={posHref}
+            onClick={onCloseMobile}
+            className={`flex items-center justify-between rounded-2xl px-3.5 py-2.5 text-xs font-extrabold transition-all ${
+              isPosActive
+                ? "bg-sulo-navy text-white shadow-md shadow-sulo-navy/20 ring-2 ring-sulo-flame"
+                : "bg-gradient-to-r from-sulo-flame to-sulo-tangerine text-white shadow-sm shadow-sulo-flame/25 hover:opacity-95"
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <ShoppingCart className="h-4 w-4 shrink-0" />
+              <span>Buka Kasir POS</span>
+            </span>
+            <span className="flex items-center gap-1 rounded-lg bg-white/20 px-2 py-0.5 text-[10px] font-bold">
+              <span>{activeSkuCount} SKU</span>
+              <ArrowUpRight className="h-3 w-3" />
+            </span>
+          </Link>
+        </div>
+
         {/* Menu Navigasi Sesuai Role */}
         <nav aria-label="Navigasi Utama" className="space-y-4">
           {SECTION_ORDER.map((section) => {
-            const sectionItems = navItems.filter((item) => item.section === section);
+            const sectionItems = navItems.filter(
+              (item) => item.section === section
+            );
             if (sectionItems.length === 0) return null;
 
             return (
@@ -119,6 +190,10 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
                   {sectionItems.map((item) => {
                     const IconComponent = ICON_MAP[item.icon];
                     const active = isRouteActive(item);
+                    const isPosItem = item.key === "pos";
+                    const badgeText =
+                      item.badge ??
+                      (isPosItem ? `${activeSkuCount} SKU` : undefined);
 
                     return (
                       <li key={item.key}>
@@ -136,13 +211,15 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
                               className={`h-4 w-4 shrink-0 transition-colors ${
                                 active
                                   ? "text-sulo-amber"
+                                  : isPosItem
+                                  ? "text-sulo-flame"
                                   : "text-sulo-navy/55 group-hover:text-sulo-flame"
                               }`}
                             />
                             <span className="truncate">{item.label}</span>
                           </span>
 
-                          {item.badge && (
+                          {badgeText && (
                             <span
                               className={`ml-2 rounded-md px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wider ${
                                 active
@@ -150,7 +227,7 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
                                   : "bg-sulo-tangerine/15 text-sulo-flame"
                               }`}
                             >
-                              {item.badge}
+                              {badgeText}
                             </span>
                           )}
                         </Link>
@@ -207,7 +284,9 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
 
   return (
     <>
-      <aside className="hidden w-72 shrink-0 lg:block">{renderSidebarContent()}</aside>
+      <aside className="hidden w-72 shrink-0 lg:block">
+        {renderSidebarContent()}
+      </aside>
 
       {mobileOpen && (
         <div className="fixed inset-0 z-50 flex lg:hidden">

@@ -7,6 +7,7 @@ import { RolePortalShell, type RoleNavItem } from "@/components/layout/RolePorta
 const OWNER_NAV_ITEMS: RoleNavItem[] = [
   { label: "Dashboard Eksekutif", href: "/owner", icon: "dashboard" },
   { label: "AI Business Assistant", href: "/owner/ai-assistant", icon: "ai", badge: "AI" },
+  { label: "Kasir POS", href: "/owner/pos", icon: "sales", badge: "POS" },
   { label: "Financial Management", href: "/owner/finance", icon: "finance" },
   { label: "Sales Management", href: "/owner/sales", icon: "sales" },
   { label: "Inventory Management", href: "/owner/inventory", icon: "inventory" },

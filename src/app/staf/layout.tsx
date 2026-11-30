@@ -7,7 +7,8 @@ import { RolePortalShell, type RoleNavItem } from "@/components/layout/RolePorta
 const STAF_NAV_ITEMS: RoleNavItem[] = [
   { label: "Dashboard Kasir", href: "/staf", icon: "dashboard" },
   { label: "AI Kasir & Stok", href: "/staf/ai-assistant", icon: "ai", badge: "AI" },
-  { label: "Transaksi Penjualan", href: "/staf/sales", icon: "sales" },
+  { label: "Kasir POS", href: "/staf/pos", icon: "sales", badge: "POS" },
+  { label: "Sales Management", href: "/staf/sales", icon: "sales" },
   { label: "Cek Stok Barang", href: "/staf/inventory", icon: "inventory" },
   { label: "Data Pelanggan", href: "/staf/customers", icon: "customers" },
 ];

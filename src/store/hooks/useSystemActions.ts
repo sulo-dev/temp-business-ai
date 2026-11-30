@@ -1,7 +1,7 @@
 // src/store/hooks/useSystemActions.ts
 "use client";
 
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { INITIAL_USERS, type MockUser } from "@/data/initial-mock-data";
 import type { UserRole } from "@/lib/rbac";
 import type { NewUserInput } from "../types";
@@ -14,6 +14,11 @@ function buildInitials(fullName: string): string {
 
 export function useSystemActions(activeUser: MockUser) {
   const [users, setUsers] = useState<MockUser[]>(INITIAL_USERS);
+
+  // Memulihkan state daftar pengguna & peran RBAC dari localStorage atau Reset Data Demo
+  const hydrateSystem = useCallback((nextUsers: MockUser[]) => {
+    setUsers(nextUsers);
+  }, []);
 
   const addUser = (input: NewUserInput): void => {
     const cleanName = input.fullName.trim();
@@ -65,5 +70,6 @@ export function useSystemActions(activeUser: MockUser) {
     addUser,
     updateUserRole,
     toggleUserStatus,
+    hydrateSystem,
   };
 }

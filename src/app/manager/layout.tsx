@@ -8,6 +8,7 @@ const MANAGER_NAV_ITEMS: RoleNavItem[] = [
   { label: "Dashboard Manager", href: "/manager", icon: "dashboard" },
   { label: "AI Business Assistant", href: "/manager/ai-assistant", icon: "ai", badge: "AI" },
   { label: "Pemantauan Kas (Baca)", href: "/manager/finance", icon: "finance" },
+  { label: "Kasir POS", href: "/manager/pos", icon: "sales", badge: "POS" },
   { label: "Sales Management", href: "/manager/sales", icon: "sales" },
   { label: "Inventory & Opname", href: "/manager/inventory", icon: "inventory" },
   { label: "Customer Management", href: "/manager/customers", icon: "customers" },
