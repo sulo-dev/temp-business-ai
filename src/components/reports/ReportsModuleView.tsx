@@ -5,7 +5,8 @@ import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   BarChart3,
-  Download,
+  FileSpreadsheet,
+  Printer,
   TrendingUp,
   Wallet,
   Receipt,
@@ -22,13 +23,26 @@ import { GlassCard, FlameButton } from "@/components/ui";
 import { ROLE_METADATA, type UserRole } from "@/lib/rbac";
 import { useBusinessStore } from "@/store/BusinessStoreProvider";
 import { formatRupiah } from "@/lib/format";
+import {
+  exportReportToCsv,
+  exportReportToPrintablePdf,
+  type ExportReportType,
+} from "@/lib/report-export";
 
 type ReportTab = "FINANCIAL_PNL" | "SALES_PRODUCTS" | "INVENTORY_AR_AP";
-type PeriodFilter = "ALL" | "THIS_MONTH" | "LAST_7_DAYS";
+type PeriodFilter = "ALL" | "THIS_MONTH" | "LAST_7_DAYS" | "CUSTOM";
+
+function toIsoDateLocal(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
 
 export function ReportsModuleView({ routeRole }: { routeRole: UserRole }) {
   const {
     settings,
+    activeUser,
     kpiSummary,
     transactions,
     products,
@@ -49,6 +63,8 @@ export function ReportsModuleView({ routeRole }: { routeRole: UserRole }) {
     canViewFinancialPnl ? "FINANCIAL_PNL" : "SALES_PRODUCTS"
   );
   const [periodFilter, setPeriodFilter] = useState<PeriodFilter>("ALL");
+  const [customStartDate, setCustomStartDate] = useState<string>("");
+  const [customEndDate, setCustomEndDate] = useState<string>("");
   const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   // Simpan timestamp klien setelah mount agar render awal 100% deterministik
@@ -58,32 +74,58 @@ export function ReportsModuleView({ routeRole }: { routeRole: UserRole }) {
     setClientNow(Date.now());
   }, []);
 
-  // Filter transaksi berdasarkan periode waktu (aman dari hydration mismatch)
-  const filteredTransactions = useMemo(() => {
+  // Konversi filter periode aktif menjadi rentang tanggal (startDate, endDate)
+  const resolvedDateRange = useMemo<{
+    startDate?: string;
+    endDate?: string;
+  }>(() => {
+    if (periodFilter === "CUSTOM") {
+      return {
+        startDate: customStartDate || undefined,
+        endDate: customEndDate || undefined,
+      };
+    }
+
     if (periodFilter === "ALL" || clientNow === null) {
-      return transactions;
+      return { startDate: undefined, endDate: undefined };
     }
 
     const now = new Date(clientNow);
-    const sevenDaysAgo = new Date(clientNow);
-    sevenDaysAgo.setDate(now.getDate() - 7);
+    const todayStr = toIsoDateLocal(now);
+
+    if (periodFilter === "LAST_7_DAYS") {
+      const sevenDaysAgo = new Date(clientNow);
+      sevenDaysAgo.setDate(now.getDate() - 7);
+      return {
+        startDate: toIsoDateLocal(sevenDaysAgo),
+        endDate: todayStr,
+      };
+    }
+
+    if (periodFilter === "THIS_MONTH") {
+      const firstOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+      return {
+        startDate: toIsoDateLocal(firstOfMonth),
+        endDate: todayStr,
+      };
+    }
+
+    return { startDate: undefined, endDate: undefined };
+  }, [periodFilter, customStartDate, customEndDate, clientNow]);
+
+  // Filter transaksi berdasarkan periode waktu (aman dari hydration mismatch)
+  const filteredTransactions = useMemo(() => {
+    const { startDate, endDate } = resolvedDateRange;
+    if (!startDate && !endDate) {
+      return transactions;
+    }
 
     return transactions.filter((tx) => {
-      const txDate = new Date(tx.date);
-      if (Number.isNaN(txDate.getTime())) return true;
-
-      if (periodFilter === "LAST_7_DAYS") {
-        return txDate >= sevenDaysAgo;
-      }
-      if (periodFilter === "THIS_MONTH") {
-        return (
-          txDate.getMonth() === now.getMonth() &&
-          txDate.getFullYear() === now.getFullYear()
-        );
-      }
+      if (startDate && tx.date < startDate) return false;
+      if (endDate && tx.date > endDate) return false;
       return true;
     });
-  }, [transactions, periodFilter, clientNow]);
+  }, [transactions, resolvedDateRange]);
 
   // Agregasi Laporan Keuangan, Pajak PPN, Penjualan Produk, & Metode Pembayaran
   const analytics = useMemo(() => {
@@ -176,7 +218,8 @@ export function ReportsModuleView({ routeRole }: { routeRole: UserRole }) {
         };
         existing.qtySold += line.quantity;
         existing.revenue += line.quantity * line.unitPrice;
-        existing.estimatedCogs += line.quantity * (prod?.activeWacHpp ?? 0);
+        existing.estimatedCogs +=
+          line.quantity * (line.unitCost ?? prod?.activeWacHpp ?? 0);
         productPerfMap.set(line.productId, existing);
       }
     }
@@ -221,75 +264,64 @@ export function ReportsModuleView({ routeRole }: { routeRole: UserRole }) {
     };
   }, [filteredTransactions, kpiSummary, products, customers, suppliers]);
 
-  // Ekspor CSV (dipanggil hanya di dalam event handler klik)
-  const handleExportCsv = () => {
-    const rows: string[][] = [];
-
-    if (canViewFinancialPnl) {
-      rows.push([
-        "Laporan Ringkasan Keuangan & Operasional",
-        settings.businessName,
-        `Peran: ${routeRole}`,
-      ]);
-      rows.push(["Metrik", "Nilai (IDR)"]);
-      rows.push(["Total Pendapatan Bersih", String(kpiSummary.totalRevenue)]);
-      rows.push(["Harga Pokok Penjualan (COGS)", String(kpiSummary.totalCogs)]);
-      rows.push(["Laba Kotor", String(analytics.grossProfit)]);
-      rows.push([
-        "Beban Operasional (OPEX)",
-        String(kpiSummary.operatingExpenses),
-      ]);
-      rows.push(["Laba Bersih (Net Profit)", String(kpiSummary.netProfit)]);
-      rows.push([
-        "Saldo Kas Terpusat",
-        String(kpiSummary.centralCashBalance),
-      ]);
-      rows.push(["PPN Keluaran", String(analytics.ppnOutput)]);
-      rows.push(["PPN Masukan", String(analytics.ppnInput)]);
-      rows.push([]);
-    } else {
-      rows.push([
-        "Laporan Operasional & Performa Penjualan",
-        settings.businessName,
-        `Peran: ${routeRole}`,
-      ]);
-      rows.push(["Metrik", "Nilai (IDR)"]);
-      rows.push(["Omzet Penjualan Kotor", String(kpiSummary.totalRevenue)]);
-      rows.push([
-        "Valuasi Aset Stok (HPP WAC)",
-        String(analytics.totalInventoryWacValuation),
-      ]);
-      rows.push(["Total Piutang Pelanggan", String(analytics.totalReceivables)]);
-      rows.push([]);
+  // Pemetaan tab aktif ke tipe dokumen ekspor formal
+  const activeExportReportType = useMemo<ExportReportType>(() => {
+    if (activeTab === "FINANCIAL_PNL") {
+      return canViewFinancialPnl ? "PROFIT_LOSS" : "CASHFLOW_LEDGER";
     }
-
-    rows.push(["SKU", "Nama Produk", "Terjual", "Satuan", "Omzet Produk (IDR)"]);
-    for (const item of analytics.productPerformance) {
-      rows.push([
-        item.sku,
-        `"${item.name.replace(/"/g, '""')}"`,
-        String(item.qtySold),
-        item.unit,
-        String(item.revenue),
-      ]);
+    if (activeTab === "INVENTORY_AR_AP") {
+      return "INVENTORY_VALUATION";
     }
+    return "CASHFLOW_LEDGER";
+  }, [activeTab, canViewFinancialPnl]);
 
-    const dateStamp = new Date().toISOString().slice(0, 10);
-    const csvContent =
-      "data:text/csv;charset=utf-8," +
-      rows.map((e) => e.join(",")).join("\n");
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    link.setAttribute("download", `SULO-Report-${routeRole}-${dateStamp}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  const showExportToast = (message: string) => {
+    setExportNotice(message);
+    setTimeout(() => {
+      setExportNotice((prev) => (prev === message ? null : prev));
+    }, 4500);
+  };
 
-    setExportNotice(
-      `File CSV laporan (${routeRole} View) berhasil diunduh ke perangkat Anda.`
+  // Ekspor Excel (.csv) dengan UTF-8 BOM sesuai tab atau jenis laporan
+  const handleExportCsv = (overrideType?: ExportReportType) => {
+    const targetType = overrideType ?? activeExportReportType;
+    const { filename } = exportReportToCsv({
+      reportType: targetType,
+      settings,
+      activeUser,
+      kpiSummary,
+      transactions,
+      products,
+      customers,
+      suppliers,
+      startDate: resolvedDateRange.startDate,
+      endDate: resolvedDateRange.endDate,
+    });
+
+    showExportToast(
+      `File Excel (${filename}) berhasil diunduh untuk tampilan ${roleMeta.shortTitle}.`
     );
-    setTimeout(() => setExportNotice(null), 4000);
+  };
+
+  // Ekspor PDF Siap Cetak A4 dengan Kop Surat Perusahaan
+  const handleExportPdf = (overrideType?: ExportReportType) => {
+    const targetType = overrideType ?? activeExportReportType;
+    exportReportToPrintablePdf({
+      reportType: targetType,
+      settings,
+      activeUser,
+      kpiSummary,
+      transactions,
+      products,
+      customers,
+      suppliers,
+      startDate: resolvedDateRange.startDate,
+      endDate: resolvedDateRange.endDate,
+    });
+
+    showExportToast(
+      `Pratinjau dokumen PDF A4 dibuka. Pilih "Save as PDF" pada dialog cetak browser.`
+    );
   };
 
   // Penjaga RBAC jika peran STAF mengakses rute /staf/reports secara langsung
@@ -342,8 +374,8 @@ export function ReportsModuleView({ routeRole }: { routeRole: UserRole }) {
           </h1>
           <p className="mt-1 text-xs text-sulo-navy/65 sm:text-sm">
             {canViewFinancialPnl
-              ? "Rekap real-time pendapatan, HPP COGS, beban operasional (OPEX), laba bersih, dan pajak PPN."
-              : "Pantau omzet penjualan kotor, produk terlaris, dan valuasi aset stok gudang (HPP WAC)."}
+              ? "Rekap real-time pendapatan, HPP COGS, beban operasional (OPEX), laba bersih, pajak PPN, serta ekspor Excel & PDF."
+              : "Pantau omzet penjualan kotor, produk terlaris, valuasi aset stok gudang (HPP WAC), serta ekspor Excel & PDF."}
           </p>
         </div>
 
@@ -357,21 +389,70 @@ export function ReportsModuleView({ routeRole }: { routeRole: UserRole }) {
             <option value="ALL">Semua Periode Sesi</option>
             <option value="THIS_MONTH">Bulan Berjalan</option>
             <option value="LAST_7_DAYS">7 Hari Terakhir</option>
+            <option value="CUSTOM">Rentang Tanggal Kustom</option>
           </select>
+
+          <button
+            type="button"
+            onClick={() => handleExportCsv()}
+            className="inline-flex items-center gap-2 rounded-2xl border border-emerald-600/30 bg-emerald-50 px-4 py-2.5 text-xs font-extrabold text-emerald-900 transition hover:bg-emerald-100"
+          >
+            <FileSpreadsheet className="h-4 w-4 text-emerald-700" />
+            <span>Ekspor Excel (.CSV)</span>
+          </button>
 
           <FlameButton
             type="button"
             variant="primary"
             size="md"
-            leftIcon={<Download className="h-4 w-4" />}
-            onClick={handleExportCsv}
+            leftIcon={<Printer className="h-4 w-4" />}
+            onClick={() => handleExportPdf()}
           >
-            Unduh Laporan CSV
+            Cetak / Simpan PDF
           </FlameButton>
         </div>
       </div>
 
-      {/* Notifikasi Ekspor CSV */}
+      {/* Input Tanggal Kustom jika PeriodFilter === CUSTOM */}
+      {periodFilter === "CUSTOM" && (
+        <GlassCard
+          variant="operational"
+          className="flex flex-wrap items-center gap-3 p-4 text-xs"
+        >
+          <span className="font-extrabold text-sulo-navy">
+            Rentang Periode Ekspor & Analitik:
+          </span>
+          <input
+            type="date"
+            value={customStartDate}
+            onChange={(e) => setCustomStartDate(e.target.value)}
+            aria-label="Tanggal Mulai"
+            className="rounded-xl border border-sulo-navy/15 bg-white px-3 py-1.5 font-semibold text-sulo-navy focus:border-sulo-flame focus:outline-none"
+          />
+          <span className="font-bold text-sulo-navy/50">s.d.</span>
+          <input
+            type="date"
+            value={customEndDate}
+            onChange={(e) => setCustomEndDate(e.target.value)}
+            aria-label="Tanggal Akhir"
+            className="rounded-xl border border-sulo-navy/15 bg-white px-3 py-1.5 font-semibold text-sulo-navy focus:border-sulo-flame focus:outline-none"
+          />
+          {(customStartDate || customEndDate) && (
+            <button
+              type="button"
+              onClick={() => {
+                setCustomStartDate("");
+                setCustomEndDate("");
+              }}
+              className="rounded-xl bg-sulo-flame/10 px-3 py-1.5 font-bold text-sulo-flame hover:bg-sulo-flame/20"
+            >
+              Reset Tanggal
+            </button>
+          )}
+        </GlassCard>
+      )}
+
+      {/* Notifikasi Ekspor CSV / PDF */}
       {exportNotice && (
         <div className="flex items-center gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-50/90 px-4 py-3 text-xs font-bold text-emerald-900">
           <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
@@ -475,7 +556,8 @@ export function ReportsModuleView({ routeRole }: { routeRole: UserRole }) {
               {formatRupiah(kpiSummary.totalRevenue)}
             </p>
             <p className="mt-1 text-[11px] font-semibold text-sulo-navy/60">
-              {analytics.validSalesCount} transaksi valid ({analytics.voidedSalesCount} void)
+              {analytics.validSalesCount} transaksi valid (
+              {analytics.voidedSalesCount} void)
             </p>
           </GlassCard>
 
@@ -659,9 +741,28 @@ export function ReportsModuleView({ routeRole }: { routeRole: UserRole }) {
             </GlassCard>
 
             <GlassCard variant="operational" className="p-6 text-xs">
-              <h3 className="font-extrabold text-sulo-navy">
-                Posisi Tagihan Berjalan (AR vs AP)
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-extrabold text-sulo-navy">
+                  Posisi Tagihan Berjalan (AR vs AP)
+                </h3>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleExportCsv("AR_AP_AGING")}
+                    className="rounded-lg border border-emerald-600/30 bg-emerald-50 px-2 py-1 text-[10px] font-extrabold text-emerald-900 transition hover:bg-emerald-100"
+                  >
+                    CSV AR/AP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportPdf("AR_AP_AGING")}
+                    className="rounded-lg bg-sulo-navy px-2 py-1 text-[10px] font-extrabold text-white transition hover:opacity-90"
+                  >
+                    PDF AR/AP
+                  </button>
+                </div>
+              </div>
+
               <div className="mt-3 grid grid-cols-2 gap-3">
                 <div className="rounded-xl border border-sulo-navy/10 bg-white/85 p-3">
                   <p className="text-[10px] font-bold uppercase text-sulo-navy/55">
@@ -829,7 +930,9 @@ export function ReportsModuleView({ routeRole }: { routeRole: UserRole }) {
                     return (
                       <tr key={p.id} className="hover:bg-sulo-navy/[0.02]">
                         <td className="px-3 py-3">
-                          <p className="font-extrabold text-sulo-navy">{p.name}</p>
+                          <p className="font-extrabold text-sulo-navy">
+                            {p.name}
+                          </p>
                           <p className="font-mono text-[10px] text-sulo-navy/55">
                             {p.sku}
                           </p>

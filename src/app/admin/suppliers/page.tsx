@@ -1,8 +1,5 @@
-// src/app/admin/suppliers/page.tsx
-"use client";
-
-import OwnerSuppliersPage from "@/app/owner/suppliers/page";
+import { SuppliersModuleView } from "@/components/suppliers/SuppliersModuleView";
 
 export default function AdminSuppliersPage() {
-  return <OwnerSuppliersPage />;
+  return <SuppliersModuleView routeRole="ADMIN" />;
 }

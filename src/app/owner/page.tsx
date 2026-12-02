@@ -204,7 +204,7 @@ export default function OwnerDashboardPage() {
                 Seluruh stok produk berada di atas batas minimum.
               </p>
             ) : (
-              <div className="mt-3 space-y-2.5">
+              <div className="mt-3 max-h-[340px] space-y-2.5 overflow-y-auto pr-1">
                 {lowStockProducts.map((item) => (
                   <div
                     key={item.id}
@@ -261,39 +261,52 @@ export default function OwnerDashboardPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-sulo-navy/10">
-              {transactions.slice(0, 5).map((tx) => (
-                <tr key={tx.id}>
-                  <td className="py-3 font-mono font-bold text-sulo-navy">{tx.refNumber}</td>
-                  <td className="py-3 text-sulo-navy/70">{formatShortDate(tx.date)}</td>
-                  <td className="py-3">
-                    <p className="font-bold text-sulo-navy">{tx.title}</p>
-                    <p className="text-[11px] text-sulo-navy/60">{tx.partyName}</p>
-                  </td>
-                  <td className="py-3">
-                    <span
-                      className={`inline-flex rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
-                        tx.paymentStatus === "PAID"
-                          ? "bg-emerald-500/15 text-emerald-800"
-                          : tx.paymentStatus === "VOID"
-                          ? "bg-slate-200 text-slate-600"
-                          : "bg-sulo-amber/30 text-sulo-navy"
+              {transactions.slice(0, 5).map((tx) => {
+                const isVoid = tx.paymentStatus === "VOID";
+                const isInflow = tx.type === "SALE" || tx.type === "INCOME";
+
+                return (
+                  <tr key={tx.id}>
+                    <td className="py-3 font-mono font-bold text-sulo-navy">
+                      {tx.refNumber}
+                    </td>
+                    <td className="py-3 text-sulo-navy/70">
+                      {formatShortDate(tx.date)}
+                    </td>
+                    <td className="py-3">
+                      <p className="font-bold text-sulo-navy">{tx.title}</p>
+                      <p className="text-[11px] text-sulo-navy/60">{tx.partyName}</p>
+                    </td>
+                    <td className="py-3">
+                      <span
+                        className={`inline-flex rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                          tx.paymentStatus === "PAID"
+                            ? "bg-emerald-500/15 text-emerald-800"
+                            : isVoid
+                            ? "bg-slate-200 text-slate-600"
+                            : "bg-sulo-amber/30 text-sulo-navy"
+                        }`}
+                      >
+                        {isVoid
+                          ? "VOID"
+                          : `${tx.paymentTerm} • ${tx.paymentMethod}`}
+                      </span>
+                    </td>
+                    <td
+                      className={`tabular-currency py-3 text-right font-extrabold ${
+                        isVoid
+                          ? "text-slate-400 line-through"
+                          : isInflow
+                          ? "text-emerald-700"
+                          : "text-sulo-flame"
                       }`}
                     >
-                      {tx.paymentStatus === "VOID" ? "VOID" : `${tx.paymentTerm} • ${tx.paymentMethod}`}
-                    </span>
-                  </td>
-                  <td
-                    className={`tabular-currency py-3 text-right font-extrabold ${
-                      tx.type === "SALE" || tx.type === "INCOME"
-                        ? "text-emerald-700"
-                        : "text-sulo-flame"
-                    }`}
-                  >
-                    {tx.type === "SALE" || tx.type === "INCOME" ? "+" : "-"}
-                    {formatRupiah(tx.grandTotal)}
-                  </td>
-                </tr>
-              ))}
+                      {isVoid ? "" : isInflow ? "+" : "-"}
+                      {formatRupiah(tx.grandTotal)}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

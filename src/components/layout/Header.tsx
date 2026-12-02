@@ -1,7 +1,7 @@
 // src/components/layout/Header.tsx
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Menu,
@@ -17,10 +17,13 @@ import {
   USER_ROLES,
   ROLE_METADATA,
   NAV_MENUS_BY_ROLE,
+  canAccessModule,
   extractModuleFromPath,
+  normalizeModuleKey,
+  resolveRoleFromPath,
   resolveSafeRouteOnRoleSwitch,
   type UserRole,
-  type AppModuleKey,
+  type AppModule,
 } from "@/lib/rbac";
 import { useBusinessStore } from "@/store/BusinessStoreProvider";
 
@@ -31,22 +34,66 @@ interface HeaderProps {
 export function Header({ onOpenMobileMenu }: HeaderProps) {
   const pathname = usePathname();
   const router = useRouter();
-  const { activeRole, activeUser, setActiveRole, notifications } = useBusinessStore();
+  const { activeRole, activeUser, setActiveRole, notifications } =
+    useBusinessStore();
 
-  const [openMenu, setOpenMenu] = useState<"NOTIFICATIONS" | "ROLE" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"NOTIFICATIONS" | "ROLE" | null>(
+    null
+  );
+  const dropdownContainerRef = useRef<HTMLDivElement>(null);
 
-  const roleMeta = ROLE_METADATA[activeRole];
+  // Sinkron dengan Sidebar: prioritaskan role dari URL jika tersedia
+  const effectiveRole = resolveRoleFromPath(pathname) ?? activeRole;
+  const roleMeta = ROLE_METADATA[effectiveRole];
+
   const currentModule = extractModuleFromPath(pathname);
-  const currentMenuMeta = NAV_MENUS_BY_ROLE[activeRole].find(
+  const currentMenuMeta = NAV_MENUS_BY_ROLE[effectiveRole].find(
     (m) => m.key === currentModule
   );
   const pageTitle = currentMenuMeta?.label ?? "Ringkasan Bisnis";
 
-  const highPriorityCount = notifications.filter((n) => n.priority === "HIGH").length;
+  // Saring notifikasi agar hanya menampilkan modul yang diizinkan untuk role aktif
+  const visibleNotifications = useMemo(() => {
+    return notifications.filter((notif) => {
+      const targetSegment = notif.actionHref.replace(/^\//, "").split("?")[0];
+      if (!targetSegment) return true;
+      return canAccessModule(effectiveRole, targetSegment as AppModule);
+    });
+  }, [notifications, effectiveRole]);
+
+  const highPriorityCount = visibleNotifications.filter(
+    (n) => n.priority === "HIGH"
+  ).length;
+
+  useEffect(() => {
+    if (!openMenu) return;
+
+    const handleClickOutside = (event: MouseEvent) => {
+      if (
+        dropdownContainerRef.current &&
+        !dropdownContainerRef.current.contains(event.target as Node)
+      ) {
+        setOpenMenu(null);
+      }
+    };
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOpenMenu(null);
+      }
+    };
+
+    document.addEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [openMenu]);
 
   const handleRoleChange = (targetRole: UserRole) => {
     setOpenMenu(null);
-    if (targetRole === activeRole) return;
+    if (targetRole === effectiveRole) return;
     setActiveRole(targetRole);
     const nextHref = resolveSafeRouteOnRoleSwitch(pathname, targetRole);
     router.push(nextHref);
@@ -54,10 +101,14 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
 
   const handleNotificationClick = (actionHref: string) => {
     setOpenMenu(null);
-    const cleanedSegment = actionHref.replace(/^\//, "") as AppModuleKey;
+    const rawSegment = actionHref.replace(/^\//, "").split("?")[0];
+    const normalizedModule = normalizeModuleKey(rawSegment as AppModule);
 
-    if (roleMeta.allowedModules.includes(cleanedSegment)) {
-      router.push(`${roleMeta.basePath}/${cleanedSegment}`);
+    if (
+      normalizedModule !== "dashboard" &&
+      canAccessModule(effectiveRole, normalizedModule)
+    ) {
+      router.push(`${roleMeta.basePath}/${normalizedModule}`);
     } else {
       router.push(roleMeta.basePath);
     }
@@ -67,7 +118,7 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
     <header className="sticky top-0 z-30 border-b border-sulo-navy/10 bg-white/80 px-4 py-3 backdrop-blur-xl sm:px-6">
       <div className="flex items-center justify-between gap-3">
         {/* Kiri: Hamburger Mobile + Judul Modul + Ringkasan Wewenang Role */}
-        <div className="flex items-center gap-3 min-w-0">
+        <div className="flex min-w-0 items-center gap-3">
           <button
             type="button"
             onClick={onOpenMobileMenu}
@@ -83,7 +134,7 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
                 {roleMeta.label}
               </span>
               <span>•</span>
-              <span className="truncate text-sulo-flame font-semibold">
+              <span className="truncate font-semibold text-sulo-flame">
                 {roleMeta.authoritySummary}
               </span>
             </div>
@@ -94,7 +145,10 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
         </div>
 
         {/* Kanan: Notifikasi, Role Switcher dengan Daftar Kapabilitas, & Profil */}
-        <div className="relative flex shrink-0 items-center gap-2.5">
+        <div
+          ref={dropdownContainerRef}
+          className="relative flex shrink-0 items-center gap-2.5"
+        >
           {/* Notifikasi */}
           <div className="relative">
             <button
@@ -108,13 +162,13 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
               className="relative flex h-9 w-9 items-center justify-center rounded-xl border border-sulo-navy/15 bg-white text-sulo-navy transition hover:border-sulo-flame/40 hover:text-sulo-flame"
             >
               <Bell className="h-4 w-4" />
-              {notifications.length > 0 && (
+              {visibleNotifications.length > 0 && (
                 <span
                   className={`absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-extrabold text-white ${
                     highPriorityCount > 0 ? "bg-sulo-flame" : "bg-sulo-navy"
                   }`}
                 >
-                  {notifications.length}
+                  {visibleNotifications.length}
                 </span>
               )}
             </button>
@@ -123,7 +177,7 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
               <div className="absolute right-0 mt-2 w-80 max-w-[90vw] rounded-2xl border border-sulo-navy/15 bg-white p-3 shadow-xl shadow-sulo-navy/10">
                 <div className="mb-2 flex items-center justify-between border-b border-sulo-navy/10 pb-2">
                   <span className="text-xs font-extrabold text-sulo-navy">
-                    Notifikasi Operasional ({notifications.length})
+                    Notifikasi Operasional ({visibleNotifications.length})
                   </span>
                   {highPriorityCount > 0 && (
                     <span className="rounded bg-sulo-flame/15 px-1.5 py-0.5 text-[10px] font-bold text-sulo-flame">
@@ -132,17 +186,19 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
                   )}
                 </div>
 
-                {notifications.length === 0 ? (
+                {visibleNotifications.length === 0 ? (
                   <p className="py-4 text-center text-xs text-sulo-navy/55">
                     Semua stok dan tagihan dalam kondisi aman.
                   </p>
                 ) : (
                   <div className="max-h-72 space-y-2 overflow-y-auto">
-                    {notifications.map((notif) => (
+                    {visibleNotifications.map((notif) => (
                       <button
                         key={notif.id}
                         type="button"
-                        onClick={() => handleNotificationClick(notif.actionHref)}
+                        onClick={() =>
+                          handleNotificationClick(notif.actionHref)
+                        }
                         className="flex w-full items-start gap-2.5 rounded-xl border border-sulo-navy/10 bg-sulo-navy/[0.02] p-2.5 text-left transition hover:border-sulo-flame/40 hover:bg-sulo-flame/[0.04]"
                       >
                         {notif.priority === "HIGH" ? (
@@ -176,7 +232,7 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
               className="flex items-center gap-1.5 rounded-xl border border-sulo-navy/15 bg-sulo-navy px-3 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-sulo-navy/90"
             >
               <Shield className="h-3.5 w-3.5 text-sulo-amber" />
-              <span>{activeRole}</span>
+              <span>{effectiveRole}</span>
               <ChevronDown className="h-3.5 w-3.5 text-white/75" />
             </button>
 
@@ -188,7 +244,7 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
                 <div className="mt-1 space-y-1.5">
                   {USER_ROLES.map((roleOption) => {
                     const meta = ROLE_METADATA[roleOption];
-                    const selected = roleOption === activeRole;
+                    const selected = roleOption === effectiveRole;
 
                     return (
                       <button
@@ -237,7 +293,9 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
               {activeUser.avatarInitials}
             </div>
             <div className="leading-tight">
-              <p className="text-xs font-bold text-sulo-navy">{activeUser.fullName}</p>
+              <p className="text-xs font-bold text-sulo-navy">
+                {activeUser.fullName}
+              </p>
               <p className="text-[10px] font-medium text-sulo-navy/55">
                 {activeUser.email}
               </p>

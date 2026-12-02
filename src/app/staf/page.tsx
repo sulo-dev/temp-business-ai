@@ -1,7 +1,7 @@
 // src/app/staf/page.tsx
 "use client";
 
-import React from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ShoppingCart,
@@ -18,7 +18,7 @@ import { GlassCard, FlameButton, TiltKpiCard } from "@/components/ui";
 import { useBusinessStore } from "@/store/BusinessStoreProvider";
 import { formatRupiah, formatShortDate } from "@/lib/format";
 
-const DAILY_ACTIVITY_BARS = [
+const BASELINE_ACTIVITY_BARS = [
   { day: "Sen", salesCount: 14, inboundUnits: 20 },
   { day: "Sel", salesCount: 18, inboundUnits: 12 },
   { day: "Rab", salesCount: 15, inboundUnits: 0 },
@@ -27,6 +27,12 @@ const DAILY_ACTIVITY_BARS = [
   { day: "Sab", salesCount: 29, inboundUnits: 10 },
   { day: "Min", salesCount: 19, inboundUnits: 5 },
 ];
+
+interface TodayDateMeta {
+  localTodayStr: string;
+  utcTodayStr: string;
+  todayIndex: number;
+}
 
 export default function StafDashboardPage() {
   const {
@@ -37,17 +43,60 @@ export default function StafDashboardPage() {
     stockLogs,
   } = useBusinessStore();
 
+  // Evaluasi tanggal & indeks hari berjalan setelah mount agar aman saat prerender Next.js
+  const [todayMeta, setTodayMeta] = useState<TodayDateMeta | null>(null);
+
+  useEffect(() => {
+    const now = new Date();
+    const localTodayStr = now.toLocaleDateString("en-CA"); // YYYY-MM-DD zona lokal
+    const utcTodayStr = now.toISOString().slice(0, 10);
+    const jsDay = now.getDay(); // 0 = Min ... 6 = Sab
+    const todayIndex = jsDay === 0 ? 6 : jsDay - 1; // 0 = Sen ... 6 = Min
+
+    setTodayMeta({ localTodayStr, utcTodayStr, todayIndex });
+  }, []);
+
   const activeProducts = products.filter((p) => p.status === "ACTIVE");
   const lowStockProducts = activeProducts.filter(
     (p) => p.currentStock <= p.minStock
   );
-  const posSales = transactions.filter(
-    (tx) => tx.type === "SALE" && tx.paymentStatus !== "VOID"
+  const posSales = useMemo(
+    () =>
+      transactions.filter(
+        (tx) => tx.type === "SALE" && tx.paymentStatus !== "VOID"
+      ),
+    [transactions]
   );
+
+  // Gabungkan transaksi POS & penerimaan barang hari ini secara real-time ke grafik
+  const activityBars = useMemo(() => {
+    if (!todayMeta) {
+      return BASELINE_ACTIVITY_BARS;
+    }
+
+    const { localTodayStr, utcTodayStr, todayIndex } = todayMeta;
+    const isToday = (dateStr: string) =>
+      dateStr.startsWith(localTodayStr) || dateStr.startsWith(utcTodayStr);
+
+    const todaySalesCount = posSales.filter((tx) => isToday(tx.date)).length;
+    const todayInboundUnits = stockLogs
+      .filter((log) => isToday(log.date) && log.quantityDelta > 0)
+      .reduce((sum, log) => sum + log.quantityDelta, 0);
+
+    return BASELINE_ACTIVITY_BARS.map((bar, idx) =>
+      idx === todayIndex
+        ? {
+            ...bar,
+            salesCount: bar.salesCount + todaySalesCount,
+            inboundUnits: bar.inboundUnits + todayInboundUnits,
+          }
+        : bar
+    );
+  }, [todayMeta, posSales, stockLogs]);
 
   const maxBar = Math.max(
     1,
-    ...DAILY_ACTIVITY_BARS.map((d) => Math.max(d.salesCount, d.inboundUnits))
+    ...activityBars.map((d) => Math.max(d.salesCount, d.inboundUnits))
   );
 
   return (
@@ -201,8 +250,8 @@ export default function StafDashboardPage() {
             </div>
           </div>
 
-          <div className="mt-6 grid grid-cols-7 items-end gap-2 sm:gap-4 pt-4">
-            {DAILY_ACTIVITY_BARS.map((item) => {
+          <div className="mt-6 grid grid-cols-7 items-end gap-2 pt-4 sm:gap-4">
+            {activityBars.map((item) => {
               const salesPct = Math.max(10, Math.round((item.salesCount / maxBar) * 100));
               const inboundPct = Math.max(6, Math.round((item.inboundUnits / maxBar) * 100));
 
@@ -212,12 +261,12 @@ export default function StafDashboardPage() {
                     <div
                       title={`${item.salesCount} Struk POS`}
                       style={{ height: `${salesPct}%` }}
-                      className="w-full max-w-[18px] rounded-t-lg bg-sulo-navy"
+                      className="w-full max-w-[18px] rounded-t-lg bg-sulo-navy transition-all duration-300"
                     />
                     <div
                       title={`${item.inboundUnits} Unit Masuk`}
                       style={{ height: `${inboundPct}%` }}
-                      className="w-full max-w-[18px] rounded-t-lg bg-gradient-to-t from-sulo-flame to-sulo-amber"
+                      className="w-full max-w-[18px] rounded-t-lg bg-gradient-to-t from-sulo-flame to-sulo-amber transition-all duration-300"
                     />
                   </div>
                   <span className="mt-2.5 text-[11px] font-bold text-sulo-navy/75">
@@ -242,7 +291,7 @@ export default function StafDashboardPage() {
               </span>
             </div>
 
-            <div className="mt-3 space-y-2.5">
+            <div className="mt-3 max-h-[340px] space-y-2.5 overflow-y-auto pr-1">
               {activeProducts.map((prod) => {
                 const isLow = prod.currentStock <= prod.minStock;
                 return (

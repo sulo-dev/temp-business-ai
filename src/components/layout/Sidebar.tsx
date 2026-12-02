@@ -7,6 +7,7 @@ import { usePathname } from "next/navigation";
 import {
   LayoutDashboard,
   ShoppingCart,
+  ShoppingBag,
   Package,
   Wallet,
   Truck,
@@ -21,10 +22,12 @@ import {
   CheckCircle2,
   Lock,
   ArrowUpRight,
+  LogOut,
 } from "lucide-react";
 import {
   NAV_MENUS_BY_ROLE,
   ROLE_METADATA,
+  extractModuleFromPath,
   resolveRoleFromPath,
   type NavMenuItem,
   type NavSection,
@@ -36,17 +39,13 @@ interface SidebarProps {
   onCloseMobile: () => void;
 }
 
-type SidebarNavItem = Pick<
-  NavMenuItem,
-  "key" | "label" | "href" | "icon" | "section" | "badge"
->;
-
 const ICON_MAP: Record<
   NavMenuItem["icon"],
   React.ComponentType<{ className?: string }>
 > = {
   LayoutDashboard,
   ShoppingCart,
+  ShoppingBag,
   Package,
   Wallet,
   Truck,
@@ -68,54 +67,27 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
   const pathname = usePathname();
   const { activeRole, settings, products } = useBusinessStore();
 
-  // Prioritaskan peran dari URL aktif agar link /pos selalu sesuai workspace yang dibuka
+  // Prioritaskan peran dari URL aktif agar link selalu sesuai workspace yang dibuka
   const effectiveRole = resolveRoleFromPath(pathname) ?? activeRole;
   const roleMeta = ROLE_METADATA[effectiveRole];
+  const activeModule = extractModuleFromPath(pathname);
+
   const posHref = `${roleMeta.basePath}/pos`;
-  const isPosActive = pathname === posHref || pathname.startsWith(`${posHref}/`);
+  const isPosActive = activeModule === "pos";
 
   const activeSkuCount = useMemo(
     () => products.filter((p) => p.status === "ACTIVE").length,
     [products]
   );
 
-  const navItems: SidebarNavItem[] = useMemo(() => {
-    const baseItems: SidebarNavItem[] = [
-      ...(NAV_MENUS_BY_ROLE[effectiveRole] ?? []),
-    ];
-    const hasPosMenu = baseItems.some(
-      (item) => item.key === "pos" || item.href === posHref
-    );
+  const navItems = NAV_MENUS_BY_ROLE[effectiveRole] ?? [];
 
-    if (!hasPosMenu) {
-      const posMenuItem: SidebarNavItem = {
-        key: "pos",
-        label: "Kasir & Penjualan (POS)",
-        href: posHref,
-        icon: "ShoppingCart",
-        section: "OPERASIONAL",
-        badge: "POS",
-      };
-
-      const firstOperationalIdx = baseItems.findIndex(
-        (item) => item.section === "OPERASIONAL"
-      );
-
-      if (firstOperationalIdx >= 0) {
-        baseItems.splice(firstOperationalIdx, 0, posMenuItem);
-      } else {
-        baseItems.push(posMenuItem);
-      }
-    }
-
-    return baseItems;
-  }, [effectiveRole, posHref]);
-
-  const isRouteActive = (item: SidebarNavItem): boolean => {
+  const isRouteActive = (item: NavMenuItem): boolean => {
     if (item.key === "dashboard") {
       return pathname === item.href;
     }
-    return pathname === item.href || pathname.startsWith(`${item.href}/`);
+    // Membandingkan langsung dengan activeModule sehingga /pos dan /sales aktif secara terpisah
+    return activeModule === item.key;
   };
 
   const renderSidebarContent = () => (
@@ -191,9 +163,6 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
                     const IconComponent = ICON_MAP[item.icon];
                     const active = isRouteActive(item);
                     const isPosItem = item.key === "pos";
-                    const badgeText =
-                      item.badge ??
-                      (isPosItem ? `${activeSkuCount} SKU` : undefined);
 
                     return (
                       <li key={item.key}>
@@ -219,7 +188,7 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
                             <span className="truncate">{item.label}</span>
                           </span>
 
-                          {badgeText && (
+                          {item.badge && (
                             <span
                               className={`ml-2 rounded-md px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wider ${
                                 active
@@ -227,7 +196,7 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
                                   : "bg-sulo-tangerine/15 text-sulo-flame"
                               }`}
                             >
-                              {badgeText}
+                              {item.badge}
                             </span>
                           )}
                         </Link>
@@ -241,43 +210,54 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
         </nav>
       </div>
 
-      {/* Kartu Transparansi Wewenang & Batasan Peran */}
-      <div className="mt-6 rounded-2xl border border-sulo-navy/10 bg-sulo-navy/[0.03] p-3.5 text-xs">
-        <div className="flex items-center justify-between border-b border-sulo-navy/10 pb-2">
-          <span className="flex items-center gap-1.5 font-extrabold text-sulo-navy">
-            <ShieldCheck className="h-4 w-4 shrink-0 text-sulo-flame" />
-            <span>Hak Akses {roleMeta.shortTitle}</span>
-          </span>
-          <span className="rounded bg-sulo-navy px-1.5 py-0.5 font-mono text-[9px] font-bold text-white">
-            {navItems.length} Modul
-          </span>
+      {/* Kartu Transparansi Wewenang & Tombol Kembali ke Portal Utama */}
+      <div className="mt-6 space-y-2.5">
+        <div className="rounded-2xl border border-sulo-navy/10 bg-sulo-navy/[0.03] p-3.5 text-xs">
+          <div className="flex items-center justify-between border-b border-sulo-navy/10 pb-2">
+            <span className="flex items-center gap-1.5 font-extrabold text-sulo-navy">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-sulo-flame" />
+              <span>Hak Akses {roleMeta.shortTitle}</span>
+            </span>
+            <span className="rounded bg-sulo-navy px-1.5 py-0.5 font-mono text-[9px] font-bold text-white">
+              {navItems.length} Modul
+            </span>
+          </div>
+
+          <ul className="mt-2.5 space-y-1.5">
+            {roleMeta.capabilities.map((cap) => (
+              <li
+                key={cap}
+                className="flex items-start gap-1.5 text-[11px] leading-snug text-sulo-navy/80"
+              >
+                <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0 text-emerald-600" />
+                <span>{cap}</span>
+              </li>
+            ))}
+          </ul>
+
+          {roleMeta.restrictions.length > 0 && (
+            <div className="mt-2.5 border-t border-sulo-navy/10 pt-2">
+              {roleMeta.restrictions.map((res) => (
+                <p
+                  key={res}
+                  className="flex items-start gap-1.5 text-[10px] leading-snug text-sulo-navy/55"
+                >
+                  <Lock className="mt-0.5 h-3 w-3 shrink-0 text-sulo-flame" />
+                  <span>{res}</span>
+                </p>
+              ))}
+            </div>
+          )}
         </div>
 
-        <ul className="mt-2.5 space-y-1.5">
-          {roleMeta.capabilities.map((cap) => (
-            <li
-              key={cap}
-              className="flex items-start gap-1.5 text-[11px] leading-snug text-sulo-navy/80"
-            >
-              <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0 text-emerald-600" />
-              <span>{cap}</span>
-            </li>
-          ))}
-        </ul>
-
-        {roleMeta.restrictions.length > 0 && (
-          <div className="mt-2.5 border-t border-sulo-navy/10 pt-2">
-            {roleMeta.restrictions.map((res) => (
-              <p
-                key={res}
-                className="flex items-start gap-1.5 text-[10px] leading-snug text-sulo-navy/55"
-              >
-                <Lock className="mt-0.5 h-3 w-3 shrink-0 text-sulo-flame" />
-                <span>{res}</span>
-              </p>
-            ))}
-          </div>
-        )}
+        <Link
+          href="/"
+          onClick={onCloseMobile}
+          className="flex w-full items-center justify-center gap-2 rounded-xl border border-sulo-navy/15 bg-white/75 py-2 text-xs font-bold text-sulo-navy/80 transition hover:border-sulo-flame/40 hover:bg-white hover:text-sulo-flame"
+        >
+          <LogOut className="h-3.5 w-3.5" />
+          <span>Ganti Portal Role</span>
+        </Link>
       </div>
     </div>
   );

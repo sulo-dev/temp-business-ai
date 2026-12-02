@@ -16,6 +16,7 @@ import {
   Receipt,
   X,
   CreditCard,
+  MessageCircle,
 } from "lucide-react";
 import { GlassCard, FlameButton } from "@/components/ui";
 import { ROLE_METADATA, type UserRole } from "@/lib/rbac";
@@ -24,11 +25,16 @@ import {
   type CashPaymentMethod,
 } from "@/store/BusinessStoreProvider";
 import { formatRupiah } from "@/lib/format";
+import {
+  buildCustomerReceivableSummaryUrl,
+  buildReceivableReminderUrl,
+} from "@/lib/whatsapp-reminder";
 
 type CustomerFilterTab = "ALL" | "WITH_RECEIVABLE" | "CLEAR";
 
 export function CustomersModuleView({ routeRole }: { routeRole: UserRole }) {
   const {
+    settings,
     customers,
     transactions,
     addCustomer,
@@ -69,7 +75,9 @@ export function CustomersModuleView({ routeRole }: { routeRole: UserRole }) {
       0
     );
     const unpaidInvoicesCount = transactions.filter(
-      (tx) => tx.type === "SALE" && tx.paymentStatus === "UNPAID"
+      (tx) =>
+        tx.type === "SALE" &&
+        (tx.paymentStatus === "UNPAID" || tx.paymentStatus === "PARTIAL")
     ).length;
 
     return {
@@ -119,6 +127,14 @@ export function CustomersModuleView({ routeRole }: { routeRole: UserRole }) {
           tx.partyName.toLowerCase() === selectedCustomer.name.toLowerCase())
     );
   }, [transactions, selectedCustomer]);
+
+  const selectedUnpaidTransactions = useMemo(
+    () =>
+      selectedCustomerTransactions.filter(
+        (tx) => tx.paymentStatus === "UNPAID" || tx.paymentStatus === "PARTIAL"
+      ),
+    [selectedCustomerTransactions]
+  );
 
   const showToast = (msg: string) => {
     setFeedbackBanner(msg);
@@ -346,15 +362,23 @@ export function CustomersModuleView({ routeRole }: { routeRole: UserRole }) {
                 </tr>
               ) : (
                 filteredCustomers.map((customer) => {
-                  const txCount = transactions.filter(
+                  const customerSales = transactions.filter(
                     (tx) =>
                       tx.type === "SALE" &&
                       (tx.customerId === customer.id ||
                         tx.partyName.toLowerCase() ===
                           customer.name.toLowerCase())
-                  ).length;
+                  );
+                  const txCount = customerSales.length;
+                  const unpaidCustomerSales = customerSales.filter(
+                    (tx) =>
+                      tx.paymentStatus === "UNPAID" ||
+                      tx.paymentStatus === "PARTIAL"
+                  );
 
                   const hasDebt = customer.activeReceivableBalance > 0;
+                  const canSendWaReminder =
+                    hasDebt || unpaidCustomerSales.length > 0;
 
                   return (
                     <tr
@@ -404,19 +428,47 @@ export function CustomersModuleView({ routeRole }: { routeRole: UserRole }) {
 
                       <td className="px-3 py-3.5 text-right">
                         {canViewReceivables ? (
-                          <button
-                            type="button"
-                            onClick={() => setSelectedCustomerId(customer.id)}
-                            className={`rounded-xl px-3 py-1.5 text-xs font-bold transition ${
-                              hasDebt && canSettleReceivables
-                                ? "bg-gradient-to-r from-sulo-flame to-sulo-tangerine text-white shadow-xs hover:opacity-95"
-                                : "border border-sulo-navy/15 bg-white text-sulo-navy hover:border-sulo-flame/40 hover:text-sulo-flame"
-                            }`}
-                          >
-                            {hasDebt && canSettleReceivables
-                              ? "Kelola & Lunasi"
-                              : "Detail Piutang"}
-                          </button>
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            {canSendWaReminder && (
+                              <a
+                                href={buildCustomerReceivableSummaryUrl({
+                                  customer,
+                                  unpaidTransactions: unpaidCustomerSales,
+                                  settings,
+                                })}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={
+                                  unpaidCustomerSales.length > 1
+                                    ? `Kirim rekap ${unpaidCustomerSales.length} faktur tempo ke WhatsApp ${customer.name}`
+                                    : `Kirim pengingat tagihan ke WhatsApp ${customer.name}`
+                                }
+                                className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/30 bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-800 transition hover:bg-emerald-100"
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                                <span>
+                                  Tagih WA
+                                  {unpaidCustomerSales.length > 1
+                                    ? ` (${unpaidCustomerSales.length})`
+                                    : ""}
+                                </span>
+                              </a>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => setSelectedCustomerId(customer.id)}
+                              className={`rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                                hasDebt && canSettleReceivables
+                                  ? "bg-gradient-to-r from-sulo-flame to-sulo-tangerine text-white shadow-xs hover:opacity-95"
+                                  : "border border-sulo-navy/15 bg-white text-sulo-navy hover:border-sulo-flame/40 hover:text-sulo-flame"
+                              }`}
+                            >
+                              {hasDebt && canSettleReceivables
+                                ? "Kelola & Lunasi"
+                                : "Detail Piutang"}
+                            </button>
+                          </div>
                         ) : (
                           <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/10 px-2.5 py-1 text-[11px] font-bold text-emerald-800">
                             <ShieldCheck className="h-3.5 w-3.5" />
@@ -568,9 +620,28 @@ export function CustomersModuleView({ routeRole }: { routeRole: UserRole }) {
                 <p className="text-[11px] font-bold uppercase tracking-wider text-sulo-navy/55">
                   Total Sisa Piutang Pelanggan
                 </p>
-                <p className="tabular-currency mt-0.5 text-xl font-extrabold text-sulo-flame">
-                  {formatRupiah(selectedCustomer.activeReceivableBalance)}
-                </p>
+                <div className="mt-0.5 flex flex-wrap items-center gap-2.5">
+                  <p className="tabular-currency text-xl font-extrabold text-sulo-flame">
+                    {formatRupiah(selectedCustomer.activeReceivableBalance)}
+                  </p>
+                  {selectedUnpaidTransactions.length > 1 && (
+                    <a
+                      href={buildCustomerReceivableSummaryUrl({
+                        customer: selectedCustomer,
+                        unpaidTransactions: selectedUnpaidTransactions,
+                        settings,
+                      })}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/30 bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-800 transition hover:bg-emerald-100"
+                    >
+                      <MessageCircle className="h-3.5 w-3.5" />
+                      <span>
+                        Rekap Semua WA ({selectedUnpaidTransactions.length})
+                      </span>
+                    </a>
+                  )}
+                </div>
               </div>
 
               {canSettleReceivables ? (
@@ -609,7 +680,9 @@ export function CustomersModuleView({ routeRole }: { routeRole: UserRole }) {
                 </div>
               ) : (
                 selectedCustomerTransactions.map((tx) => {
-                  const isUnpaid = tx.paymentStatus === "UNPAID";
+                  const isUnpaid =
+                    tx.paymentStatus === "UNPAID" ||
+                    tx.paymentStatus === "PARTIAL";
                   return (
                     <div
                       key={tx.id}
@@ -637,10 +710,27 @@ export function CustomersModuleView({ routeRole }: { routeRole: UserRole }) {
                         </p>
                       </div>
 
-                      <div className="flex items-center justify-between gap-3 sm:justify-end">
+                      <div className="flex flex-wrap items-center justify-between gap-2 sm:justify-end">
                         <span className="tabular-currency font-extrabold text-sulo-navy">
                           {formatRupiah(tx.grandTotal)}
                         </span>
+
+                        {isUnpaid && (
+                          <a
+                            href={buildReceivableReminderUrl({
+                              transaction: tx,
+                              customers,
+                              settings,
+                            })}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={`Kirim pengingat tagihan ${tx.refNumber} ke WhatsApp ${selectedCustomer.name}`}
+                            className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/30 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-bold text-emerald-800 transition hover:bg-emerald-100"
+                          >
+                            <MessageCircle className="h-3.5 w-3.5" />
+                            <span>Tagih WA</span>
+                          </a>
+                        )}
 
                         {isUnpaid && canSettleReceivables && (
                           <FlameButton

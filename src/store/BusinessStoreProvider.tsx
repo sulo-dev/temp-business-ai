@@ -36,6 +36,7 @@ import type {
   BusinessStoreContextValue,
   DerivedNotification,
   KpiSummary,
+  PartialReturnSaleInput,
   StockMovementLog,
 } from "./types";
 import type { AiProposedAction } from "@/components/ai/AiConfirmationCard";
@@ -187,6 +188,215 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
     [trade]
   );
 
+  // Retur barang sebagian (Partial Refund) dengan pemulihan stok, PPN, HPP & kas/piutang proporsional
+  const partialReturnSale = useCallback(
+    (input: PartialReturnSaleInput) => {
+      const targetTx = trade.transactions.find(
+        (tx) => tx.id === input.transactionId
+      );
+      if (!targetTx || targetTx.type !== "SALE") {
+        throw new Error("Faktur penjualan tidak ditemukan.");
+      }
+      if (targetTx.paymentStatus === "VOID") {
+        throw new Error("Faktur yang sudah VOID tidak dapat diretur.");
+      }
+      if (!targetTx.items || targetTx.items.length === 0) {
+        throw new Error("Faktur ini tidak memiliki rincian item untuk diretur.");
+      }
+
+      const validReturnLines = input.items
+        .filter((entry) => entry.quantity > 0)
+        .map((entry) => {
+          const origLine = targetTx.items!.find(
+            (l) => l.productId === entry.productId
+          );
+          if (!origLine) {
+            throw new Error("Item retur tidak ditemukan pada faktur.");
+          }
+          if (entry.quantity > origLine.quantity) {
+            throw new Error(
+              `Jumlah retur ${origLine.productName} melebihi jumlah beli (${origLine.quantity}).`
+            );
+          }
+          return { origLine, returnQty: entry.quantity };
+        });
+
+      if (validReturnLines.length === 0) {
+        throw new Error("Pilih minimal 1 item dengan jumlah retur lebih dari 0.");
+      }
+
+      const origGrossSubtotal = targetTx.items.reduce(
+        (sum, l) => sum + l.unitPrice * l.quantity,
+        0
+      );
+      const returnedGrossSubtotal = validReturnLines.reduce(
+        (sum, r) => sum + r.origLine.unitPrice * r.returnQty,
+        0
+      );
+
+      // Hitung proporsi diskon & PPN agar pembukuan tetap presisi
+      const netRatio =
+        origGrossSubtotal > 0 ? targetTx.netAmount / origGrossSubtotal : 1;
+      const taxRatio =
+        targetTx.netAmount > 0 ? targetTx.taxAmount / targetTx.netAmount : 0;
+
+      const returnedNetAmount = Math.round(returnedGrossSubtotal * netRatio);
+      const returnedTaxAmount = Math.round(returnedNetAmount * taxRatio);
+      const refundGrandTotal = returnedNetAmount + returnedTaxAmount;
+
+      const nowIso = new Date().toISOString();
+      const todayStr = nowIso.split("T")[0];
+      const uniqueSeed =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID().slice(0, 8)
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+      const returnRefNumber = `RTR-${targetTx.refNumber.replace(
+        /^INV-/,
+        ""
+      )}-${uniqueSeed.slice(0, 4).toUpperCase()}`;
+      const cleanReason = input.reason.trim() || "Retur sebagian oleh pelanggan";
+
+      let returnedCogs = 0;
+      const newLogs: StockMovementLog[] = [];
+
+      // 1. Kembalikan stok fisik ke produk & catat kartu stok PARTIAL_RETURN
+      const updatedProducts = inventory.products.map((prod) => {
+        const matchedReturn = validReturnLines.find(
+          (r) => r.origLine.productId === prod.id
+        );
+        if (!matchedReturn) return prod;
+
+        const unitCost = matchedReturn.origLine.unitCost ?? prod.activeWacHpp;
+        returnedCogs += unitCost * matchedReturn.returnQty;
+        const nextStock = prod.currentStock + matchedReturn.returnQty;
+
+        newLogs.push({
+          id: `stk-${uniqueSeed}-rtr-${prod.id}`,
+          date: todayStr,
+          productId: prod.id,
+          sku: prod.sku,
+          productName: prod.name,
+          movementType: "PARTIAL_RETURN",
+          quantityDelta: matchedReturn.returnQty,
+          balanceAfter: nextStock,
+          reference: returnRefNumber,
+          note: `Retur sebagian ${targetTx.refNumber}: ${cleanReason}`,
+          actorName: activeUser.fullName,
+        });
+
+        return {
+          ...prod,
+          currentStock: nextStock,
+        };
+      });
+
+      inventory.hydrateInventory(
+        updatedProducts,
+        deduplicateStockLogs([...newLogs, ...inventory.stockLogs])
+      );
+
+      // 2. Perbarui item & nilai nominal pada faktur asli
+      const remainingItems = targetTx.items
+        .map((line) => {
+          const ret = validReturnLines.find(
+            (r) => r.origLine.productId === line.productId
+          );
+          if (!ret) return line;
+          return {
+            ...line,
+            quantity: line.quantity - ret.returnQty,
+          };
+        })
+        .filter((line) => line.quantity > 0);
+
+      const isFullyReturned = remainingItems.length === 0;
+      const updatedTitle = isFullyReturned
+        ? `${targetTx.title} [Retur Penuh]`
+        : `${remainingItems
+            .map((i) => `${i.productName} (${i.quantity}x)`)
+            .join(", ")} [Retur Sebagian]`;
+
+      const updatedTransactions = trade.transactions.map((tx) => {
+        if (tx.id !== targetTx.id) return tx;
+        return {
+          ...tx,
+          items: remainingItems,
+          title: updatedTitle,
+          netAmount: isFullyReturned
+            ? 0
+            : Math.max(0, tx.netAmount - returnedNetAmount),
+          taxAmount: isFullyReturned
+            ? 0
+            : Math.max(0, tx.taxAmount - returnedTaxAmount),
+          grandTotal: isFullyReturned
+            ? 0
+            : Math.max(0, tx.grandTotal - refundGrandTotal),
+          totalCogs: isFullyReturned
+            ? 0
+            : Math.max(0, tx.totalCogs - returnedCogs),
+          paymentStatus: isFullyReturned ? ("VOID" as const) : tx.paymentStatus,
+          voidReason: isFullyReturned ? cleanReason : tx.voidReason,
+        };
+      });
+
+      // 3. Sinkronkan arus kas (jika PAID) atau saldo piutang pelanggan (jika TEMPO/UNPAID)
+      if (targetTx.paymentStatus === "PAID" && refundGrandTotal > 0) {
+        const refundMethod = input.refundMethod ?? "Tunai";
+        finance.adjustCashBalance(-refundGrandTotal);
+
+        const refundAuditTx = {
+          id: `tx-rtr-${uniqueSeed}`,
+          refNumber: returnRefNumber,
+          type: "EXPENSE" as const,
+          category: "Retur Penjualan",
+          title: `Refund Retur ${targetTx.refNumber} (${cleanReason})`,
+          partyName: targetTx.partyName,
+          customerId: targetTx.customerId,
+          netAmount: returnedNetAmount,
+          taxAmount: returnedTaxAmount,
+          grandTotal: refundGrandTotal,
+          totalCogs: 0,
+          paymentTerm: "LUNAS" as const,
+          paymentStatus: "PAID" as const,
+          paymentMethod: refundMethod,
+          date: todayStr,
+          createdByUserId: activeUser.id,
+        };
+
+        trade.hydrateTrade(trade.customers, trade.suppliers, [
+          refundAuditTx,
+          ...updatedTransactions,
+        ]);
+      } else {
+        // Kurangi activeReceivableBalance pada pelanggan terkait agar piutang tetap sinkron
+        const updatedCustomers =
+          targetTx.customerId && refundGrandTotal > 0
+            ? trade.customers.map((cust) =>
+                cust.id === targetTx.customerId
+                  ? {
+                      ...cust,
+                      activeReceivableBalance: Math.max(
+                        0,
+                        cust.activeReceivableBalance - refundGrandTotal
+                      ),
+                    }
+                  : cust
+              )
+            : trade.customers;
+
+        trade.hydrateTrade(
+          updatedCustomers,
+          trade.suppliers,
+          updatedTransactions
+        );
+      }
+
+      return { refNumber: returnRefNumber, refundGrandTotal };
+    },
+    [activeUser, finance, inventory, trade]
+  );
+
   const notifications = useMemo<DerivedNotification[]>(() => {
     const basePath = ROLE_METADATA[activeRole].basePath;
     const receivableTargetHref = canAccessModule(activeRole, "finance")
@@ -226,7 +436,11 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
       if (tx.type === "SALE") {
         dynamicRevenue += tx.netAmount;
         dynamicCogs += tx.totalCogs;
-      } else if (tx.type === "EXPENSE") {
+      } else if (
+        tx.type === "EXPENSE" &&
+        tx.category !== "Retur Penjualan"
+      ) {
+        // Jurnal refund retur mengecualikan OPEX karena pendapatan pada faktur asli sudah dikurangi
         dynamicOpex += tx.netAmount;
       }
     }
@@ -435,6 +649,7 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
       kpiSummary,
       recordSale: trade.recordSale,
       voidSale,
+      partialReturnSale,
       recordPurchase: trade.recordPurchase,
       recordCashTransaction: trade.recordCashTransaction,
       settleReceivable: trade.settleReceivable,
@@ -481,6 +696,7 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
       notifications,
       kpiSummary,
       voidSale,
+      partialReturnSale,
       executeAiAction,
       resetDemoData,
       isStoreHydrated,

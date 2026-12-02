@@ -9,7 +9,6 @@ import type {
 } from "@/data/initial-mock-data";
 import type { AiProposedAction } from "@/components/ai/AiConfirmationCard";
 
-
 export type CashPaymentMethod = "Tunai" | "Transfer Bank" | "QRIS";
 export type TransactionPaymentMethod = CashPaymentMethod | "Tempo";
 
@@ -21,8 +20,22 @@ export interface SaleLineInput {
 export interface SaleLineDetail {
   productId: string;
   productName: string;
+  sku?: string;
   quantity: number;
   unitPrice: number;
+  unitCost?: number;
+}
+
+export interface PartialReturnItemInput {
+  productId: string;
+  quantity: number;
+}
+
+export interface PartialReturnSaleInput {
+  transactionId: string;
+  items: PartialReturnItemInput[];
+  reason: string;
+  refundMethod?: CashPaymentMethod;
 }
 
 export interface NewSaleInput {
@@ -30,7 +43,7 @@ export interface NewSaleInput {
   discountAmount?: number;
   applyGlobalTax: boolean;
   paymentTerm: "LUNAS" | "TEMPO";
-  paymentMethod: CashPaymentMethod | "Tempo";
+  paymentMethod: TransactionPaymentMethod;
   customerId?: string;
   dueDate?: string;
 }
@@ -41,7 +54,7 @@ export interface NewPurchaseInput {
   quantity: number;
   unitPurchasePrice: number;
   paymentTerm: "LUNAS" | "TEMPO";
-  paymentMethod: CashPaymentMethod | "Tempo";
+  paymentMethod: TransactionPaymentMethod;
   dueDate?: string;
 }
 
@@ -106,7 +119,8 @@ export type StockMovementType =
   | "SALE_OUT"
   | "OPNAME_ADJ"
   | "WAREHOUSE_IN"
-  | "VOID_RETURN";
+  | "VOID_RETURN"
+  | "PARTIAL_RETURN";
 
 export interface StockMovementLog {
   id: string;
@@ -121,8 +135,6 @@ export interface StockMovementLog {
   note: string;
   actorName: string;
 }
-
-// src/store/types.ts
 
 export interface ExtendedTransaction {
   id: string;
@@ -140,9 +152,11 @@ export interface ExtendedTransaction {
   totalCogs: number;
   paymentTerm: "LUNAS" | "TEMPO";
   paymentStatus: "PAID" | "PARTIAL" | "UNPAID" | "VOID";
-  paymentMethod: string;
+  paymentMethod: TransactionPaymentMethod | string;
   dueDate?: string;
   voidReason?: string;
+  voidedAt?: string;
+  voidedByUserId?: string;
   date: string;
   createdByUserId: string;
 }
@@ -181,8 +195,13 @@ export interface BusinessStoreContextValue {
   transactions: ExtendedTransaction[];
   notifications: DerivedNotification[];
   kpiSummary: KpiSummary;
+// src/store/types.ts (di dalam interface BusinessStoreContextValue)
   recordSale: (input: NewSaleInput) => { refNumber: string };
   voidSale: (transactionId: string, reason: string) => void;
+  partialReturnSale: (input: PartialReturnSaleInput) => {
+    refNumber: string;
+    refundGrandTotal: number;
+  };
   recordPurchase: (input: NewPurchaseInput) => {
     refNumber: string;
     newWacHpp: number;

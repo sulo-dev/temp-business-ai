@@ -1,7 +1,7 @@
 // src/app/admin/finance/page.tsx
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Wallet,
   ArrowUpRight,
@@ -9,10 +9,15 @@ import {
   CheckCircle2,
   AlertCircle,
   PlusCircle,
+  MessageCircle,
+  Clock,
 } from "lucide-react";
 import { GlassCard, FlameButton, TiltKpiCard } from "@/components/ui";
+import { ReportExportBar } from "@/components/reports/ReportExportBar";
+import { CashflowLedgerTable } from "@/components/finance/CashFlowLedgerTable";
 import { useBusinessStore } from "@/store/BusinessStoreProvider";
 import { formatRupiah, formatShortDate } from "@/lib/format";
+import { buildReceivableReminderUrl } from "@/lib/whatsapp-reminder";
 
 const EXPENSE_CATEGORIES = [
   "Listrik & Air",
@@ -24,8 +29,11 @@ const EXPENSE_CATEGORIES = [
 
 const INCOME_CATEGORIES = ["Pendapatan Lain-lain", "Retur Pemasok"];
 
+type PaymentChannel = "Tunai" | "Transfer Bank" | "QRIS";
+
 export default function AdminFinancePage() {
   const {
+    settings,
     kpiSummary,
     transactions,
     customers,
@@ -39,27 +47,53 @@ export default function AdminFinancePage() {
   const [category, setCategory] = useState<string>(EXPENSE_CATEGORIES[0]);
   const [title, setTitle] = useState<string>("");
   const [amount, setAmount] = useState<number>(0);
-  const [paymentMethod, setPaymentMethod] = useState<"Tunai" | "Transfer Bank" | "QRIS">("Tunai");
-  const [typeFilter, setTypeFilter] = useState<"ALL" | "SALE" | "EXPENSE" | "INCOME" | "PURCHASE">("ALL");
-  const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentChannel>("Tunai");
+  const [settlementMethod, setSettlementMethod] =
+    useState<PaymentChannel>("Transfer Bank");
+  const [feedback, setFeedback] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
 
-  const totalReceivables = customers.reduce((sum, c) => sum + c.activeReceivableBalance, 0);
-  const totalPayables = suppliers.reduce((sum, s) => sum + s.activePayableBalance, 0);
+  // Evaluasi tanggal hari ini di sisi klien setelah mount agar aman saat prerender Next.js
+  const [todayIso, setTodayIso] = useState<string>("");
+
+  useEffect(() => {
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = String(now.getMonth() + 1).padStart(2, "0");
+    const day = String(now.getDate()).padStart(2, "0");
+    setTodayIso(`${year}-${month}-${day}`);
+  }, []);
+
+  const isOverdue = (dueDate?: string) =>
+    Boolean(todayIso && dueDate && dueDate.slice(0, 10) < todayIso);
+
+  const totalReceivables = customers.reduce(
+    (sum, c) => sum + c.activeReceivableBalance,
+    0
+  );
+  const totalPayables = suppliers.reduce(
+    (sum, s) => sum + s.activePayableBalance,
+    0
+  );
 
   const unpaidSales = transactions.filter(
-    (tx) => tx.type === "SALE" && tx.paymentStatus === "UNPAID"
+    (tx) =>
+      tx.type === "SALE" &&
+      (tx.paymentStatus === "UNPAID" || tx.paymentStatus === "PARTIAL")
   );
   const unpaidPurchases = transactions.filter(
-    (tx) => tx.type === "PURCHASE" && tx.paymentStatus === "UNPAID"
-  );
-
-  const filteredTransactions = transactions.filter((tx) =>
-    typeFilter === "ALL" ? true : tx.type === typeFilter
+    (tx) =>
+      tx.type === "PURCHASE" &&
+      (tx.paymentStatus === "UNPAID" || tx.paymentStatus === "PARTIAL")
   );
 
   const handleTypeChange = (nextType: "EXPENSE" | "INCOME") => {
     setEntryType(nextType);
-    setCategory(nextType === "EXPENSE" ? EXPENSE_CATEGORIES[0] : INCOME_CATEGORIES[0]);
+    setCategory(
+      nextType === "EXPENSE" ? EXPENSE_CATEGORIES[0] : INCOME_CATEGORIES[0]
+    );
   };
 
   const handleSubmitCash = (e: React.FormEvent) => {
@@ -68,7 +102,7 @@ export default function AdminFinancePage() {
       const res = recordCashTransaction({
         type: entryType,
         category,
-        title,
+        title: title.trim() || `${category} - Operasional`,
         amount,
         paymentMethod,
       });
@@ -86,9 +120,43 @@ export default function AdminFinancePage() {
     }
   };
 
+  const handleSettleAr = (txId: string, refNumber: string) => {
+    try {
+      settleReceivable(txId, settlementMethod);
+      setFeedback({
+        type: "success",
+        text: `Piutang ${refNumber} lunas via ${settlementMethod}. Saldo Kas Terpusat bertambah.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: "error",
+        text: err instanceof Error ? err.message : "Gagal melunasi piutang.",
+      });
+    }
+  };
+
+  const handleSettleAp = (txId: string, refNumber: string) => {
+    try {
+      settlePayable(txId, settlementMethod);
+      setFeedback({
+        type: "success",
+        text: `Utang ${refNumber} dibayarkan via ${settlementMethod}. Saldo Kas Terpusat berkurang.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: "error",
+        text:
+          err instanceof Error ? err.message : "Gagal melunasi utang pemasok.",
+      });
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <GlassCard variant="card" className="flex flex-wrap items-center justify-between gap-4 p-5">
+      <GlassCard
+        variant="card"
+        className="flex flex-wrap items-center justify-between gap-4 p-5"
+      >
         <div>
           <span className="rounded-md bg-sulo-flame/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-sulo-flame">
             Admin Cash & Settlement Operations
@@ -101,6 +169,13 @@ export default function AdminFinancePage() {
           </p>
         </div>
       </GlassCard>
+
+      {/* Toolbar Ekspor Arus Kas & Aging Piutang/Utang (Tanpa Laba Rugi Owner) */}
+      <ReportExportBar
+        defaultReportType="CASHFLOW_LEDGER"
+        allowedReportTypes={["CASHFLOW_LEDGER", "AR_AP_AGING"]}
+        compact
+      />
 
       {feedback && (
         <div
@@ -135,7 +210,7 @@ export default function AdminFinancePage() {
           value={formatRupiah(totalReceivables)}
           trendLabel={`${unpaidSales.length} Tagihan`}
           subtitle="menunggu pelunasan masuk"
-          trendPositive={false}
+          trendPositive={unpaidSales.length === 0}
           accentTone="amber"
           icon3D={<ArrowUpRight className="h-5 w-5" />}
         />
@@ -144,7 +219,7 @@ export default function AdminFinancePage() {
           value={formatRupiah(totalPayables)}
           trendLabel={`${unpaidPurchases.length} Tagihan`}
           subtitle="kewajiban pembayaran keluar"
-          trendPositive={false}
+          trendPositive={unpaidPurchases.length === 0}
           accentTone="flame"
           icon3D={<ArrowDownRight className="h-5 w-5" />}
         />
@@ -163,7 +238,9 @@ export default function AdminFinancePage() {
                 type="button"
                 onClick={() => handleTypeChange("EXPENSE")}
                 className={`rounded-xl py-2 ${
-                  entryType === "EXPENSE" ? "bg-sulo-flame text-white" : "text-sulo-navy/70"
+                  entryType === "EXPENSE"
+                    ? "bg-sulo-flame text-white"
+                    : "text-sulo-navy/70"
                 }`}
               >
                 Kas Keluar
@@ -172,7 +249,9 @@ export default function AdminFinancePage() {
                 type="button"
                 onClick={() => handleTypeChange("INCOME")}
                 className={`rounded-xl py-2 ${
-                  entryType === "INCOME" ? "bg-sulo-navy text-white" : "text-sulo-navy/70"
+                  entryType === "INCOME"
+                    ? "bg-sulo-navy text-white"
+                    : "text-sulo-navy/70"
                 }`}
               >
                 Kas Masuk
@@ -188,13 +267,14 @@ export default function AdminFinancePage() {
                 onChange={(e) => setCategory(e.target.value)}
                 className="w-full rounded-xl border border-sulo-navy/15 bg-white/90 px-3 py-2 text-xs text-sulo-navy"
               >
-                {(entryType === "EXPENSE" ? EXPENSE_CATEGORIES : INCOME_CATEGORIES).map(
-                  (cat) => (
-                    <option key={cat} value={cat}>
-                      {cat}
-                    </option>
-                  )
-                )}
+                {(entryType === "EXPENSE"
+                  ? EXPENSE_CATEGORIES
+                  : INCOME_CATEGORIES
+                ).map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
               </select>
             </div>
 
@@ -235,7 +315,7 @@ export default function AdminFinancePage() {
                 <select
                   value={paymentMethod}
                   onChange={(e) =>
-                    setPaymentMethod(e.target.value as "Tunai" | "Transfer Bank" | "QRIS")
+                    setPaymentMethod(e.target.value as PaymentChannel)
                   }
                   className="w-full rounded-xl border border-sulo-navy/15 bg-white/90 px-3 py-2 text-xs text-sulo-navy"
                 >
@@ -260,13 +340,27 @@ export default function AdminFinancePage() {
 
         {/* Antrean Pelunasan AR & AP */}
         <GlassCard variant="operational" className="space-y-5 p-5 lg:col-span-7">
-          <div>
-            <h2 className="text-base font-bold text-sulo-navy">
-              Antrean Pelunasan Piutang & Utang
-            </h2>
-            <p className="text-xs text-sulo-navy/60">
-              Klik tombol lunasi saat dana diterima atau dibayarkan ke pemasok.
-            </p>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold text-sulo-navy">
+                Antrean Pelunasan Piutang & Utang
+              </h2>
+              <p className="text-xs text-sulo-navy/60">
+                Kirim pengingat tagihan via WhatsApp atau lunasi saat dana diterima/dibayarkan.
+              </p>
+            </div>
+            <select
+              value={settlementMethod}
+              onChange={(e) =>
+                setSettlementMethod(e.target.value as PaymentChannel)
+              }
+              aria-label="Kanal pelunasan piutang dan utang"
+              className="rounded-xl border border-sulo-navy/15 bg-white px-2.5 py-1.5 text-xs font-bold text-sulo-navy"
+            >
+              <option value="Transfer Bank">Pelunasan: Transfer</option>
+              <option value="Tunai">Pelunasan: Tunai</option>
+              <option value="QRIS">Pelunasan: QRIS</option>
+            </select>
           </div>
 
           <div className="space-y-2.5">
@@ -278,40 +372,66 @@ export default function AdminFinancePage() {
                 Semua piutang pelanggan telah lunas.
               </p>
             ) : (
-              unpaidSales.map((tx) => (
-                <div
-                  key={tx.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-sulo-navy/10 bg-white/85 p-3 text-xs"
-                >
-                  <div>
-                    <span className="font-mono font-bold text-sulo-navy">{tx.refNumber}</span>
-                    <span className="mx-2 text-sulo-navy/35">•</span>
-                    <span className="font-bold text-sulo-navy">{tx.partyName}</span>
-                    <p className="text-[11px] text-sulo-navy/60">
-                      Tempo: {tx.dueDate ? formatShortDate(tx.dueDate) : "-"}
-                    </p>
+              unpaidSales.map((tx) => {
+                const overdue = isOverdue(tx.dueDate);
+                return (
+                  <div
+                    key={tx.id}
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border p-3 text-xs ${
+                      overdue
+                        ? "border-sulo-flame/35 bg-sulo-flame/[0.04]"
+                        : "border-sulo-navy/10 bg-white/85"
+                    }`}
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-bold text-sulo-navy">
+                          {tx.refNumber}
+                        </span>
+                        <span className="text-sulo-navy/35">•</span>
+                        <span className="font-bold text-sulo-navy">
+                          {tx.partyName}
+                        </span>
+                        {overdue && (
+                          <span className="inline-flex items-center gap-1 rounded bg-sulo-flame/15 px-1.5 py-0.5 text-[10px] font-bold text-sulo-flame">
+                            <Clock className="h-2.5 w-2.5" /> Lewat Tempo
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-sulo-navy/60">
+                        Tempo: {tx.dueDate ? formatShortDate(tx.dueDate) : "-"}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="tabular-currency mr-0.5 font-extrabold text-sulo-flame">
+                        {formatRupiah(tx.grandTotal)}
+                      </span>
+                      <a
+                        href={buildReceivableReminderUrl({
+                          transaction: tx,
+                          customers,
+                          settings,
+                        })}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={`Kirim pengingat tagihan ${tx.refNumber} ke WhatsApp ${tx.partyName}`}
+                        className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/30 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-bold text-emerald-800 transition hover:bg-emerald-100"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        <span>Tagih WA</span>
+                      </a>
+                      <FlameButton
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        onClick={() => handleSettleAr(tx.id, tx.refNumber)}
+                      >
+                        Terima Pelunasan
+                      </FlameButton>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2.5">
-                    <span className="tabular-currency font-extrabold text-sulo-flame">
-                      {formatRupiah(tx.grandTotal)}
-                    </span>
-                    <FlameButton
-                      type="button"
-                      variant="primary"
-                      size="sm"
-                      onClick={() => {
-                        settleReceivable(tx.id, paymentMethod);
-                        setFeedback({
-                          type: "success",
-                          text: `Piutang ${tx.refNumber} lunas via ${paymentMethod}.`,
-                        });
-                      }}
-                    >
-                      Terima Pelunasan
-                    </FlameButton>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 
@@ -324,110 +444,63 @@ export default function AdminFinancePage() {
                 Semua utang pemasok telah lunas.
               </p>
             ) : (
-              unpaidPurchases.map((tx) => (
-                <div
-                  key={tx.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-sulo-navy/10 bg-white/85 p-3 text-xs"
-                >
-                  <div>
-                    <span className="font-mono font-bold text-sulo-navy">{tx.refNumber}</span>
-                    <span className="mx-2 text-sulo-navy/35">•</span>
-                    <span className="font-bold text-sulo-navy">{tx.partyName}</span>
-                    <p className="text-[11px] text-sulo-navy/60">
-                      Tempo: {tx.dueDate ? formatShortDate(tx.dueDate) : "-"}
-                    </p>
+              unpaidPurchases.map((tx) => {
+                const overdue = isOverdue(tx.dueDate);
+                return (
+                  <div
+                    key={tx.id}
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border p-3 text-xs ${
+                      overdue
+                        ? "border-sulo-flame/35 bg-sulo-flame/[0.04]"
+                        : "border-sulo-navy/10 bg-white/85"
+                    }`}
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-bold text-sulo-navy">
+                          {tx.refNumber}
+                        </span>
+                        <span className="text-sulo-navy/35">•</span>
+                        <span className="font-bold text-sulo-navy">
+                          {tx.partyName}
+                        </span>
+                        {overdue && (
+                          <span className="inline-flex items-center gap-1 rounded bg-sulo-flame/15 px-1.5 py-0.5 text-[10px] font-bold text-sulo-flame">
+                            <Clock className="h-2.5 w-2.5" /> Lewat Tempo
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-sulo-navy/60">
+                        Tempo: {tx.dueDate ? formatShortDate(tx.dueDate) : "-"}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <span className="tabular-currency font-extrabold text-sulo-navy">
+                        {formatRupiah(tx.grandTotal)}
+                      </span>
+                      <FlameButton
+                        type="button"
+                        variant="navy"
+                        size="sm"
+                        onClick={() => handleSettleAp(tx.id, tx.refNumber)}
+                      >
+                        Bayar Sekarang
+                      </FlameButton>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2.5">
-                    <span className="tabular-currency font-extrabold text-sulo-navy">
-                      {formatRupiah(tx.grandTotal)}
-                    </span>
-                    <FlameButton
-                      type="button"
-                      variant="navy"
-                      size="sm"
-                      onClick={() => {
-                        settlePayable(tx.id, paymentMethod);
-                        setFeedback({
-                          type: "success",
-                          text: `Utang ${tx.refNumber} dibayarkan via ${paymentMethod}.`,
-                        });
-                      }}
-                    >
-                      Bayar Sekarang
-                    </FlameButton>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </GlassCard>
       </div>
 
-      {/* Tabel Riwayat Kas */}
-      <GlassCard variant="operational" className="p-5">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-base font-bold text-sulo-navy">Buku Kas Operasional</h2>
-          <div className="flex flex-wrap gap-1.5 rounded-xl border border-sulo-navy/10 bg-white/80 p-1 text-xs font-bold">
-            {(
-              [
-                { key: "ALL", label: "Semua" },
-                { key: "SALE", label: "Penjualan" },
-                { key: "EXPENSE", label: "Kas Keluar" },
-                { key: "INCOME", label: "Kas Masuk" },
-                { key: "PURCHASE", label: "Pembelian" },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => setTypeFilter(tab.key)}
-                className={`rounded-lg px-2.5 py-1 ${
-                  typeFilter === tab.key ? "bg-sulo-navy text-white" : "text-sulo-navy/70"
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[660px] text-left text-xs">
-            <thead>
-              <tr className="border-b border-sulo-navy/10 text-sulo-navy/60">
-                <th className="py-2.5 font-semibold">No. Referensi</th>
-                <th className="py-2.5 font-semibold">Tanggal</th>
-                <th className="py-2.5 font-semibold">Keterangan</th>
-                <th className="py-2.5 font-semibold">Metode</th>
-                <th className="py-2.5 text-right font-semibold">Nominal</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-sulo-navy/10">
-              {filteredTransactions.map((tx) => {
-                const isInflow = tx.type === "SALE" || tx.type === "INCOME";
-                return (
-                  <tr key={tx.id}>
-                    <td className="py-3 font-mono font-bold text-sulo-navy">{tx.refNumber}</td>
-                    <td className="py-3 text-sulo-navy/70">{formatShortDate(tx.date)}</td>
-                    <td className="py-3 font-medium text-sulo-navy">{tx.title}</td>
-                    <td className="py-3 text-sulo-navy/75">
-                      {tx.paymentStatus === "PAID" ? tx.paymentMethod : "Tempo (Belum Lunas)"}
-                    </td>
-                    <td
-                      className={`tabular-currency py-3 text-right font-bold ${
-                        isInflow ? "text-emerald-700" : "text-sulo-flame"
-                      }`}
-                    >
-                      {isInflow ? "+" : "-"}
-                      {formatRupiah(tx.grandTotal)}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </GlassCard>
+      {/* Buku Kas Operasional (Menggunakan Komponen Bersama) */}
+      <CashflowLedgerTable
+        transactions={transactions}
+        routeRole="ADMIN"
+        title="Buku Kas Operasional"
+      />
     </div>
   );
 }
