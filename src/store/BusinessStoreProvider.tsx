@@ -32,19 +32,88 @@ import {
   type SuloPersistedSnapshot,
 } from "./persistence";
 import type {
-  AiExecutionResult,
   BusinessStoreContextValue,
   DerivedNotification,
   KpiSummary,
   PartialReturnSaleInput,
   StockMovementLog,
 } from "./types";
-import type { AiProposedAction } from "@/components/ai/AiConfirmationCard";
 import { formatRupiah } from "@/lib/format";
 
 export * from "./types";
 
 const BusinessStoreContext = createContext<BusinessStoreContextValue | null>(null);
+
+type CashMethodLiteral = "Tunai" | "Transfer Bank" | "QRIS";
+
+interface FlexibleAiPayload {
+  nominal?: number;
+  amount?: number;
+  qty?: number;
+  unitCost?: number;
+  productId?: string;
+  productSku?: string;
+  productName?: string;
+  customerId?: string;
+  customerName?: string;
+  customerPhone?: string;
+  supplierId?: string;
+  supplierName?: string;
+  transactionId?: string;
+  refNumber?: string;
+  dueDate?: string;
+  paymentTerm?: "LUNAS" | "TEMPO";
+  paymentMethod?: string;
+  category?: string;
+  note?: string;
+  waMessageDraft?: string;
+  currentSellingPrice?: number;
+  recommendedSellingPrice?: number;
+  physicalStock?: number;
+  poItems?: {
+    productId: string;
+    sku?: string;
+    productName?: string;
+    unit?: string;
+    quantity: number;
+    unitCost?: number;
+  }[];
+}
+
+interface FlexibleAiAction {
+  id: string;
+  type: string;
+  title: string;
+  summary?: string;
+  allowedRoles?: readonly UserRole[];
+  payload?: FlexibleAiPayload;
+}
+
+const VALID_CASH_METHODS: readonly CashMethodLiteral[] = [
+  "Tunai",
+  "Transfer Bank",
+  "QRIS",
+];
+
+function resolveCashPaymentMethod(
+  candidate: unknown,
+  fallback: CashMethodLiteral = "Transfer Bank"
+): CashMethodLiteral {
+  return typeof candidate === "string" &&
+    (VALID_CASH_METHODS as readonly string[]).includes(candidate)
+    ? (candidate as CashMethodLiteral)
+    : fallback;
+}
+
+function normalizeIndonesianWaPhone(rawPhone?: string): string | null {
+  if (!rawPhone) return null;
+  const digits = rawPhone.replace(/\D/g, "");
+  if (digits.length < 9) return null;
+  if (digits.startsWith("0")) return `62${digits.slice(1)}`;
+  if (digits.startsWith("62")) return digits;
+  if (digits.startsWith("8")) return `62${digits}`;
+  return digits;
+}
 
 function getDefaultDueDate(daysAhead = 7): string {
   const date = new Date();
@@ -162,6 +231,17 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
   // 3. Fungsi Reset Data Demo ke kondisi awal
   const resetDemoData = useCallback(() => {
     clearPersistedStore();
+
+    if (typeof window !== "undefined") {
+      try {
+        const rolesToClear: UserRole[] = ["OWNER", "ADMIN", "MANAGER", "STAF"];
+        for (const roleKey of rolesToClear) {
+          window.localStorage.removeItem(`sulo_ai_chat_history_v1_${roleKey}`);
+        }
+      } catch {
+        // Abaikan jika localStorage tidak tersedia
+      }
+    }
 
     const seed = initialSeedRef.current;
     if (!seed) return;
@@ -369,7 +449,6 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
           ...updatedTransactions,
         ]);
       } else {
-        // Kurangi activeReceivableBalance pada pelanggan terkait agar piutang tetap sinkron
         const updatedCustomers =
           targetTx.customerId && refundGrandTotal > 0
             ? trade.customers.map((cust) =>
@@ -440,7 +519,6 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
         tx.type === "EXPENSE" &&
         tx.category !== "Retur Penjualan"
       ) {
-        // Jurnal refund retur mengecualikan OPEX karena pendapatan pada faktur asli sudah dikurangi
         dynamicOpex += tx.netAmount;
       }
     }
@@ -459,9 +537,16 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
     };
   }, [trade.transactions, finance.settings.centralCashBalance]);
 
-  const executeAiAction = useCallback(
-    (action: AiProposedAction): AiExecutionResult => {
-      if (!action.allowedRoles.includes(activeRole)) {
+  const executeAiAction = useCallback<
+    BusinessStoreContextValue["executeAiAction"]
+  >(
+    (rawAction) => {
+      const action = rawAction as unknown as FlexibleAiAction;
+
+      if (
+        Array.isArray(action.allowedRoles) &&
+        !action.allowedRoles.includes(activeRole)
+      ) {
         return {
           success: false,
           message: `Akses ditolak: peran ${activeRole} tidak memiliki izin mengeksekusi ${action.type}.`,
@@ -472,79 +557,377 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
 
       try {
         switch (action.type) {
-          case "RECORD_OPEX": {
-            const nominal = Math.max(0, Number(payload.nominal ?? 850000));
+          // 1. PENCATATAN BEBAN KAS OPERASIONAL (OPEX)
+          case "RECORD_OPEX":
+          case "RECORD_CASH_EXPENSE": {
+            if (!canAccessModule(activeRole, "finance")) {
+              return {
+                success: false,
+                message: `Akses ditolak: peran ${activeRole} tidak memiliki izin mencatat pengeluaran kas.`,
+              };
+            }
+
+            const nominal = Number(payload.nominal ?? payload.amount ?? 850000);
+            if (!Number.isFinite(nominal) || nominal <= 0) {
+              return {
+                success: false,
+                message: "Nominal pengeluaran kas harus lebih besar dari Rp 0.",
+              };
+            }
+
+            const paymentMethod = resolveCashPaymentMethod(
+              payload.paymentMethod,
+              "Transfer Bank"
+            );
+
             const { refNumber } = trade.recordCashTransaction({
               type: "EXPENSE",
-              category: "Operasional & Utilitas",
+              category: payload.category?.trim() || "Operasional & Utilitas",
               title:
                 payload.note?.trim() ||
                 `Pengeluaran Operasional (AI • ${activeUser.fullName})`,
               amount: nominal,
-              paymentMethod: "Transfer Bank",
+              paymentMethod,
             });
 
             return {
               success: true,
-              message: `Jurnal ${refNumber} sebesar ${formatRupiah(nominal)} tercatat. Saldo kas pusat & laba bersih diperbarui.`,
+              message: `Jurnal ${refNumber} sebesar ${formatRupiah(nominal)} (${paymentMethod}) tercatat. Saldo kas pusat & laba bersih diperbarui.`,
             };
           }
 
-          case "SETTLE_RECEIVABLE": {
-            const unpaidSaleTx = trade.transactions.find(
-              (tx) => tx.type === "SALE" && tx.paymentStatus === "UNPAID"
-            );
-
-            if (!unpaidSaleTx) {
+          // 2. PELUNASAN PIUTANG PELANGGAN SPESIFIK (AR)
+          case "SETTLE_RECEIVABLE":
+          case "SETTLE_SPECIFIC_AR": {
+            if (!canAccessModule(activeRole, "finance")) {
               return {
                 success: false,
-                message: "Tidak ditemukan faktur penjualan tempo yang belum lunas.",
+                message: `Akses ditolak: peran ${activeRole} tidak memiliki otoritas pelunasan piutang.`,
               };
             }
 
-            trade.settleReceivable(unpaidSaleTx.id, "Transfer Bank");
+            const targetTxId = payload.transactionId;
+            const targetRef = (payload.refNumber ?? "").trim().toUpperCase();
+            const targetCustomerId = payload.customerId;
+            const targetPartyName = (payload.customerName ?? "").toLowerCase();
 
-            return {
-              success: true,
-              message: `Faktur ${unpaidSaleTx.refNumber} (${unpaidSaleTx.partyName}) sebesar ${formatRupiah(unpaidSaleTx.grandTotal)} dilunasi ke kas pusat.`,
-            };
-          }
+            const unpaidSales = trade.transactions.filter(
+              (tx) =>
+                tx.type === "SALE" &&
+                (tx.paymentStatus === "UNPAID" ||
+                  tx.paymentStatus === "PARTIAL")
+            );
 
-          case "DRAFT_RESTOCK_PO": {
-            const targetProduct =
-              inventory.products.find((p) => p.id === payload.productId) ??
-              inventory.products[0];
-            const targetSupplier = trade.suppliers[0];
-            const qty = Math.max(1, Number(payload.qty ?? 25));
+            const matchedSaleTx =
+              unpaidSales.find((tx) => targetTxId && tx.id === targetTxId) ??
+              unpaidSales.find(
+                (tx) => targetRef && tx.refNumber.toUpperCase() === targetRef
+              ) ??
+              unpaidSales.find(
+                (tx) =>
+                  (targetCustomerId && tx.customerId === targetCustomerId) ||
+                  (targetPartyName &&
+                    tx.partyName.toLowerCase().includes(targetPartyName))
+              ) ??
+              unpaidSales[0];
 
-            if (!targetProduct || !targetSupplier) {
+            if (!matchedSaleTx) {
               return {
                 success: false,
-                message: "Data produk atau pemasok tidak tersedia untuk membuat PO.",
+                message:
+                  "Tidak ditemukan faktur penjualan tempo yang belum lunas.",
               };
             }
 
-            const unitPurchasePrice = Number(
-              payload.unitCost ?? targetProduct.activeWacHpp
+            const paymentMethod = resolveCashPaymentMethod(
+              payload.paymentMethod,
+              "Transfer Bank"
             );
 
-            const { refNumber, newWacHpp } = trade.recordPurchase({
-              supplierId: targetSupplier.id,
-              productId: targetProduct.id,
-              quantity: qty,
-              unitPurchasePrice,
-              paymentTerm: "TEMPO",
-              paymentMethod: "Tempo",
-              dueDate: getDefaultDueDate(7),
-            });
+            trade.settleReceivable(matchedSaleTx.id, paymentMethod);
 
             return {
               success: true,
-              message: `PO ${refNumber} (+${qty} ${targetProduct.unit} ${targetProduct.name}) diproses dengan HPP WAC baru ${formatRupiah(newWacHpp)}.`,
+              message: `Faktur ${matchedSaleTx.refNumber} (${matchedSaleTx.partyName}) sebesar ${formatRupiah(matchedSaleTx.grandTotal)} dilunasi ke kas pusat via ${paymentMethod}.`,
             };
           }
 
-          case "STOCK_OPNAME_ADJUST": {
+          // 3. PELUNASAN UTANG PEMASOK SPESIFIK (AP)
+          case "SETTLE_PAYABLE": {
+            if (!canAccessModule(activeRole, "finance")) {
+              return {
+                success: false,
+                message: `Akses ditolak: peran ${activeRole} tidak memiliki otoritas pembayaran utang pemasok.`,
+              };
+            }
+
+            const targetTxId = payload.transactionId;
+            const targetRef = (payload.refNumber ?? "").trim().toUpperCase();
+            const targetSupplierId = payload.supplierId;
+            const targetPartyName = (payload.supplierName ?? "").toLowerCase();
+
+            const unpaidPurchases = trade.transactions.filter(
+              (tx) =>
+                tx.type === "PURCHASE" &&
+                (tx.paymentStatus === "UNPAID" ||
+                  tx.paymentStatus === "PARTIAL")
+            );
+
+            const matchedPoTx =
+              unpaidPurchases.find(
+                (tx) => targetTxId && tx.id === targetTxId
+              ) ??
+              unpaidPurchases.find(
+                (tx) => targetRef && tx.refNumber.toUpperCase() === targetRef
+              ) ??
+              unpaidPurchases.find(
+                (tx) =>
+                  (targetSupplierId && tx.supplierId === targetSupplierId) ||
+                  (targetPartyName &&
+                    tx.partyName.toLowerCase().includes(targetPartyName))
+              ) ??
+              unpaidPurchases[0];
+
+            if (!matchedPoTx) {
+              return {
+                success: false,
+                message:
+                  "Tidak ditemukan tagihan utang pemasok (PO Tempo) yang belum lunas.",
+              };
+            }
+
+            const paymentMethod = resolveCashPaymentMethod(
+              payload.paymentMethod,
+              "Transfer Bank"
+            );
+
+            trade.settlePayable(matchedPoTx.id, paymentMethod);
+
+            return {
+              success: true,
+              message: `Tagihan PO ${matchedPoTx.refNumber} (${matchedPoTx.partyName}) sebesar ${formatRupiah(matchedPoTx.grandTotal)} berhasil dibayar via ${paymentMethod}.`,
+            };
+          }
+
+          // 4. DRAFT RESTOCK PO (SINGLE SKU & BATCH MULTI-SKU)
+          case "DRAFT_RESTOCK_PO":
+          case "CREATE_DRAFT_PO":
+          case "CREATE_MULTI_PO": {
+            if (!canAccessModule(activeRole, "suppliers")) {
+              return {
+                success: false,
+                message: `Akses ditolak: peran ${activeRole} tidak diizinkan menerbitkan Purchase Order.`,
+              };
+            }
+
+            const resolvedSupplier =
+              trade.suppliers.find((s) => s.id === payload.supplierId) ??
+              trade.suppliers.find(
+                (s) =>
+                  payload.supplierName &&
+                  s.name
+                    .toLowerCase()
+                    .includes(payload.supplierName.toLowerCase())
+              ) ??
+              trade.suppliers[0];
+
+            if (!resolvedSupplier) {
+              return {
+                success: false,
+                message:
+                  "Data pemasok belum tersedia untuk membuat Purchase Order.",
+              };
+            }
+
+            const paymentTerm =
+              payload.paymentTerm === "LUNAS" ? "LUNAS" : "TEMPO";
+            const paymentMethod =
+              paymentTerm === "TEMPO"
+                ? "Tempo"
+                : resolveCashPaymentMethod(
+                    payload.paymentMethod,
+                    "Transfer Bank"
+                  );
+            const dueDate =
+              paymentTerm === "TEMPO"
+                ? payload.dueDate ?? getDefaultDueDate(7)
+                : undefined;
+
+            const rawItems =
+              Array.isArray(payload.poItems) && payload.poItems.length > 0
+                ? payload.poItems
+                : [
+                    {
+                      productId:
+                        payload.productId ?? inventory.products[0]?.id ?? "",
+                      quantity: Number(payload.qty ?? 25),
+                      unitCost: Number(payload.unitCost ?? 0),
+                    },
+                  ];
+
+            const createdRefs: string[] = [];
+            let totalPoAmount = 0;
+
+            for (const item of rawItems) {
+              const targetProduct =
+                inventory.products.find((p) => p.id === item.productId) ??
+                inventory.products[0];
+              if (!targetProduct) continue;
+
+              const qty = Math.max(1, Math.round(Number(item.quantity) || 1));
+              const unitPurchasePrice =
+                Number(item.unitCost) > 0
+                  ? Number(item.unitCost)
+                  : targetProduct.activeWacHpp;
+
+              const { refNumber } = trade.recordPurchase({
+                supplierId: resolvedSupplier.id,
+                productId: targetProduct.id,
+                quantity: qty,
+                unitPurchasePrice,
+                paymentTerm,
+                paymentMethod,
+                dueDate,
+              });
+
+              createdRefs.push(refNumber);
+              totalPoAmount += qty * unitPurchasePrice;
+            }
+
+            if (createdRefs.length === 0) {
+              return {
+                success: false,
+                message:
+                  "Data produk tidak tersedia untuk menerbitkan Purchase Order.",
+              };
+            }
+
+            return {
+              success: true,
+              message: `${createdRefs.length} PO (${createdRefs.join(", ")}) ke ${resolvedSupplier.name} senilai ${formatRupiah(totalPoAmount)} (${paymentTerm}) berhasil diproses & stok + HPP WAC diperbarui.`,
+            };
+          }
+
+          // 5. PENGINGAT PENAGIHAN WHATSAPP (AR)
+          case "SEND_WA_REMINDER": {
+            const targetTxId = payload.transactionId;
+            const targetRef = (payload.refNumber ?? "").trim().toUpperCase();
+
+            const matchedInvoice = trade.transactions.find(
+              (tx) =>
+                tx.type === "SALE" &&
+                ((targetTxId && tx.id === targetTxId) ||
+                  (targetRef && tx.refNumber.toUpperCase() === targetRef))
+            );
+
+            const targetCustomer =
+              trade.customers.find(
+                (c) =>
+                  c.id === (matchedInvoice?.customerId ?? payload.customerId)
+              ) ??
+              trade.customers.find(
+                (c) =>
+                  (matchedInvoice?.partyName ?? payload.customerName) &&
+                  c.name
+                    .toLowerCase()
+                    .includes(
+                      (
+                        matchedInvoice?.partyName ??
+                        payload.customerName ??
+                        ""
+                      ).toLowerCase()
+                    )
+              );
+
+            const normalizedPhone = normalizeIndonesianWaPhone(
+              payload.customerPhone ?? targetCustomer?.phone
+            );
+
+            if (!normalizedPhone) {
+              return {
+                success: false,
+                message: `Nomor WhatsApp pelanggan untuk ${matchedInvoice?.partyName ?? payload.customerName ?? "faktur ini"} belum tersedia.`,
+              };
+            }
+
+            const partyDisplay =
+              matchedInvoice?.partyName ??
+              targetCustomer?.name ??
+              payload.customerName ??
+              "Pelanggan";
+            const refDisplay =
+              matchedInvoice?.refNumber ?? payload.refNumber ?? "Faktur Tempo";
+            const amountDisplay = formatRupiah(
+              matchedInvoice?.grandTotal ?? Number(payload.amount ?? 0)
+            );
+            const dueDisplay =
+              matchedInvoice?.dueDate ?? payload.dueDate ?? "-";
+
+            const waDraft =
+              payload.waMessageDraft?.trim() ||
+              `Halo ${partyDisplay}, kami dari ${finance.settings.businessName} ingin mengingatkan tagihan faktur *${refDisplay}* sebesar *${amountDisplay}* dengan jatuh tempo *${dueDisplay}*. Terima kasih atas kerja samanya.`;
+
+            const waUrl = `https://wa.me/${normalizedPhone}?text=${encodeURIComponent(
+              waDraft
+            )}`;
+
+            if (typeof window !== "undefined") {
+              window.open(waUrl, "_blank", "noopener,noreferrer");
+            }
+
+            return {
+              success: true,
+              message: `Tautan pengingat WhatsApp dibuka untuk ${partyDisplay} (${refDisplay}).`,
+            };
+          }
+
+          // 6. PENYESUAIAN HARGA JUAL SKU (OWNER / MANAGER)
+          case "ADJUST_SELLING_PRICE": {
+            if (activeRole !== "OWNER" && activeRole !== "MANAGER") {
+              return {
+                success: false,
+                message: `Akses ditolak: hanya Owner atau Manager yang berhak mengubah harga jual SKU.`,
+              };
+            }
+
+            const newPrice = Math.round(
+              Number(payload.recommendedSellingPrice ?? 0)
+            );
+            const targetProduct = inventory.products.find(
+              (p) => p.id === payload.productId
+            );
+
+            if (!targetProduct || !Number.isFinite(newPrice) || newPrice <= 0) {
+              return {
+                success: false,
+                message:
+                  "Produk target atau nominal harga jual baru tidak valid.",
+              };
+            }
+
+            const oldPrice = targetProduct.sellingPrice;
+            const updatedProducts = inventory.products.map((p) =>
+              p.id === targetProduct.id ? { ...p, sellingPrice: newPrice } : p
+            );
+
+            inventory.hydrateInventory(updatedProducts, uniqueStockLogs);
+
+            return {
+              success: true,
+              message: `Harga jual ${targetProduct.name} (${targetProduct.sku}) diperbarui dari ${formatRupiah(oldPrice)} menjadi ${formatRupiah(newPrice)}.`,
+            };
+          }
+
+          // 7. AUDIT STOCK OPNAME
+          case "STOCK_OPNAME_ADJUST":
+          case "STOCK_ADJUSTMENT": {
+            if (!canAccessModule(activeRole, "inventory")) {
+              return {
+                success: false,
+                message: `Akses ditolak: peran ${activeRole} tidak diizinkan mengeksekusi Stock Opname.`,
+              };
+            }
+
             const targetProduct =
               inventory.products.find((p) => p.id === payload.productId) ??
               inventory.products[0];
@@ -556,10 +939,13 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
               };
             }
 
-            const physicalStock = Math.max(
-              0,
-              targetProduct.currentStock + Number(payload.qty ?? 0)
-            );
+            const physicalStock =
+              typeof payload.physicalStock === "number"
+                ? Math.max(0, Math.round(payload.physicalStock))
+                : Math.max(
+                    0,
+                    targetProduct.currentStock + Number(payload.qty ?? 0)
+                  );
 
             const { difference } = inventory.recordStockOpname({
               productId: targetProduct.id,
@@ -575,6 +961,7 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
             };
           }
 
+          // 8. PENERIMAAN BARANG MASUK GUDANG (SEMUA PERAN TERMASUK STAF)
           case "INBOUND_RECEIVING": {
             const targetProduct =
               inventory.products.find((p) => p.id === payload.productId) ??
@@ -591,7 +978,8 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
             inventory.recordWarehouseReceiving(
               targetProduct.id,
               qty,
-              `Penerimaan fisik gudang via AI Assistant oleh ${activeUser.fullName}`
+              payload.note?.trim() ||
+                `Penerimaan fisik gudang via AI Assistant oleh ${activeUser.fullName}`
             );
 
             return {
@@ -600,6 +988,7 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
             };
           }
 
+          // 9. REGISTRASI PELANGGAN BARU (SEMUA PERAN TERMASUK STAF)
           case "REGISTER_CUSTOMER": {
             const customerName = (
               payload.customerName ?? "CV Mitra Sejahtera"
@@ -608,7 +997,7 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
             trade.addCustomer({
               name: customerName,
               phone: payload.customerPhone ?? "0812-4400-8899",
-              address: "Makassar, Sulawesi Selatan",
+              address: payload.note?.trim() || "Makassar, Sulawesi Selatan",
             });
 
             return {
@@ -630,7 +1019,14 @@ export function BusinessStoreProvider({ children }: { children: React.ReactNode 
         };
       }
     },
-    [activeRole, activeUser.fullName, inventory, trade]
+    [
+      activeRole,
+      activeUser.fullName,
+      finance.settings.businessName,
+      inventory,
+      trade,
+      uniqueStockLogs,
+    ]
   );
 
   const contextValue = useMemo<BusinessStoreContextValue>(

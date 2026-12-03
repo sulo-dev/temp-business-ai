@@ -1,7 +1,7 @@
 // src/components/ai/AiAssistantModuleView.tsx
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Send,
   ShieldCheck,
@@ -15,103 +15,92 @@ import {
   WifiOff,
 } from "lucide-react";
 import { GlassCard, FlameButton } from "@/components/ui";
-import { ROLE_METADATA, type UserRole } from "@/lib/rbac";
+import {
+  getAiPermissions,
+  ROLE_METADATA,
+  type UserRole,
+} from "@/lib/rbac";
+import {
+  buildAiBusinessSnapshot,
+  buildDynamicAiPromptSuggestions,
+  type AiBusinessSnapshot,
+} from "@/lib/ai-context";
 import { useBusinessStore } from "@/store/BusinessStoreProvider";
+import type {
+  AiAnalyticsCard,
+  AiExecutionResult,
+  AiProposedAction,
+} from "@/store/types";
 import { formatRupiah } from "@/lib/format";
 import { AiReactiveOrb } from "./AiReactiveOrb";
 import type { AiOrbState } from "./AiOrbFallback";
-import {
-  AiConfirmationCard,
-  type AiProposedAction,
-} from "./AiConfirmationCard";
+import { AiConfirmationCard } from "./AiConfirmationCard";
 
 interface ChatMessage {
   id: string;
   sender: "USER" | "AI";
   content: string;
   timestamp: string;
+  roleContext: UserRole;
   sourceEngine?: "LLM" | "LOCAL";
+  providerName?: string;
+  analyticsCards?: AiAnalyticsCard[];
   proposedAction?: AiProposedAction;
 }
 
 type EnginePreference = "AUTO" | "LOCAL_ONLY";
 
-interface RolePromptConfig {
-  greeting: string;
-  allowedScopeLabels: string[];
-  blockedScopeLabels: string[];
-  quickPrompts: string[];
+const CHAT_STORAGE_PREFIX = "sulo_ai_chat_history_v1_";
+const MAX_STORED_MESSAGES = 40;
+
+const ROLE_GREETING: Record<UserRole, string> = {
+  OWNER:
+    "Halo Owner! Saya terhubung penuh dengan kas terpusat, laba rugi bersih, pajak PPN, piutang/utang, dan valuasi HPP WAC. Setiap aksi yang Anda setujui akan langsung memperbarui data sistem.",
+  ADMIN:
+    "Halo Admin! Saya siap membantu rekonsiliasi saldo kas pusat, pelunasan tagihan tempo (AR/AP), rekap pajak PPN, serta pencatatan jurnal operasional secara real-time.",
+  MANAGER:
+    "Halo Manager! Konteks saya difokuskan pada performa omzet kotor toko, perputaran stok gudang, prioritas restock PO (HPP WAC), audit margin, dan jadwal stock opname.",
+  STAF:
+    "Halo! Saya siap membantu pengecekan sisa stok rak untuk kasir POS, pencatatan penerimaan barang masuk gudang, dan pendaftaran kontak pelanggan baru.",
+};
+
+function getClockTime(): string {
+  return new Date().toLocaleTimeString("id-ID", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
-const ROLE_AI_CONFIG: Record<UserRole, RolePromptConfig> = {
-  OWNER: {
-    greeting:
-      "Halo Owner! Saya terhubung penuh dengan kas terpusat, laba rugi bersih, pajak PPN, piutang/utang, dan valuasi HPP WAC. Setiap aksi yang Anda setujui akan langsung memperbarui data sistem.",
-    allowedScopeLabels: [
-      "Laba Bersih & Margin",
-      "Saldo Kas & OPEX",
-      "Piutang & Utang Tempo",
-      "Valuasi Stok (HPP WAC)",
-    ],
-    blockedScopeLabels: [],
-    quickPrompts: [
-      "Ringkas posisi kas, laba bersih, dan piutang bulan ini",
-      "Buat draf PO restock 25 unit untuk produk stok menipis",
-      "Catat biaya operasional listrik & internet Rp 850.000",
-    ],
-  },
-  ADMIN: {
-    greeting:
-      "Halo Admin! Saya siap membantu rekonsiliasi saldo kas pusat, pelunasan tagihan tempo (AR/AP), rekap pajak PPN, serta pencatatan jurnal operasional secara real-time.",
-    allowedScopeLabels: [
-      "Saldo Kas Terpusat",
-      "Piutang (AR) & Utang (AP)",
-      "Rekap Pajak PPN",
-      "Jurnal Kas & Pelunasan",
-    ],
-    blockedScopeLabels: ["Ubah Tarif Pajak PPN", "Kelola Akun Owner"],
-    quickPrompts: [
-      "Cek total piutang pelanggan dan utang pemasok yang belum lunas",
-      "Siapkan pelunasan piutang pelanggan jatuh tempo",
-      "Catat pengeluaran administrasi kantor Rp 450.000",
-    ],
-  },
-  MANAGER: {
-    greeting:
-      "Halo Manager! Konteks saya difokuskan pada performa omzet kotor toko, perputaran stok gudang, prioritas restock PO (HPP WAC), dan jadwal stock opname.",
-    allowedScopeLabels: [
-      "Omzet Penjualan Kotor",
-      "Valuasi Stok & HPP WAC",
-      "Prioritas Restock PO",
-      "Piutang Pelanggan",
-    ],
-    blockedScopeLabels: ["Laba Bersih & OPEX", "Saldo Kas Terpusat"],
-    quickPrompts: [
-      "Produk mana saja yang menyentuh stok minimum dan perlu PO?",
-      "Buat draf PO restock 25 unit untuk stok kritis",
-      "Siapkan penyesuaian stock opname gudang hari ini",
-    ],
-  },
-  STAF: {
-    greeting:
-      "Halo! Saya siap membantu pengecekan sisa stok rak untuk kasir POS, pencatatan penerimaan barang masuk gudang, dan pendaftaran kontak pelanggan baru.",
-    allowedScopeLabels: [
-      "Sisa Stok Rak & Harga Jual",
-      "Penerimaan Barang Masuk",
-      "Direktori Pelanggan POS",
-    ],
-    blockedScopeLabels: [
-      "HPP Modal & Margin",
-      "Laba Rugi & Kas Pusat",
-      "Purchase Order Pemasok",
-    ],
-    quickPrompts: [
-      "Cek daftar produk yang stoknya menipis di rak",
-      "Catat penerimaan barang masuk gudang 20 unit",
-      "Daftarkan pelanggan baru atas nama CV Mitra Sejahtera",
-    ],
-  },
-};
+function loadChatHistory(role: UserRole): ChatMessage[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(`${CHAT_STORAGE_PREFIX}${role}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is ChatMessage =>
+        Boolean(item) &&
+        typeof item.id === "string" &&
+        (item.sender === "USER" || item.sender === "AI") &&
+        item.roleContext === role
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveChatHistory(role: UserRole, messages: ChatMessage[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      `${CHAT_STORAGE_PREFIX}${role}`,
+      JSON.stringify(messages.slice(-MAX_STORED_MESSAGES))
+    );
+  } catch {
+    // Abaikan jika kapasitas localStorage penuh
+  }
+}
 
 export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
   const {
@@ -121,149 +110,146 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
     products,
     customers,
     suppliers,
+    transactions,
+    stockLogs,
     executeAiAction,
+    isStoreHydrated,
   } = useBusinessStore();
 
   const roleMeta = ROLE_METADATA[routeRole];
-  const aiConfig = ROLE_AI_CONFIG[routeRole];
+  const aiPermissions = useMemo(
+    () => getAiPermissions(routeRole),
+    [routeRole]
+  );
 
+  const [todayIso, setTodayIso] = useState("2026-12-03");
   const [orbState, setOrbState] = useState<AiOrbState>("IDLE");
   const [inputValue, setInputValue] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
   const [enginePreference, setEnginePreference] =
     useState<EnginePreference>("AUTO");
-  const [activeEngineStatus, setActiveEngineStatus] = useState<
-    "LLM" | "LOCAL"
-  >("LOCAL");
+  const [activeEngineStatus, setActiveEngineStatus] =
+    useState<"LLM" | "LOCAL">("LOCAL");
   const [activeProviderName, setActiveProviderName] = useState<string | null>(
     null
   );
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
 
-  const [messages, setMessages] = useState<ChatMessage[]>(() => [
-    {
-      id: "welcome-msg",
-      sender: "AI",
-      content: aiConfig.greeting,
-      timestamp: "Baru saja",
-    },
-  ]);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
 
-  // Snapshot terisolasi RBAC untuk tampilan lokal maupun payload API LLM
-  const contextSnapshot = useMemo(() => {
-    const activeProducts = products.filter((p) => p.status === "ACTIVE");
-    const lowStock = activeProducts.filter(
-      (p) => p.currentStock <= p.minStock
-    );
-    const totalReceivables = customers.reduce(
-      (sum, c) => sum + c.activeReceivableBalance,
-      0
-    );
-    const totalPayables = suppliers.reduce(
-      (sum, s) => sum + s.activePayableBalance,
-      0
-    );
-    const inventoryWacValue = products.reduce(
-      (sum, p) => sum + p.currentStock * p.activeWacHpp,
-      0
-    );
+  useEffect(() => {
+    setTodayIso(new Date().toISOString().slice(0, 10));
+  }, []);
 
-    return {
-      lowStock,
-      totalReceivables,
-      totalPayables,
-      inventoryWacValue,
-      centralCash:
-        routeRole === "OWNER" || routeRole === "ADMIN"
-          ? kpiSummary.centralCashBalance
-          : null,
-      netProfit:
-        routeRole === "OWNER" || routeRole === "ADMIN"
-          ? kpiSummary.netProfit
-          : null,
-      opex:
-        routeRole === "OWNER" || routeRole === "ADMIN"
-          ? kpiSummary.operatingExpenses
-          : null,
-    };
-  }, [routeRole, products, customers, suppliers, kpiSummary]);
+  // Muat riwayat percakapan per peran dari localStorage setelah store terhidrasi
+  useEffect(() => {
+    if (!isStoreHydrated) return;
+    const saved = loadChatHistory(routeRole);
+    if (saved.length > 0) {
+      setMessages(saved);
+    } else {
+      setMessages([
+        {
+          id: `welcome-${routeRole}`,
+          sender: "AI",
+          content: ROLE_GREETING[routeRole],
+          timestamp: "Baru saja",
+          roleContext: routeRole,
+        },
+      ]);
+    }
+  }, [routeRole, isStoreHydrated]);
 
-  // Susun payload konteks yang sudah disanitasi ketat sesuai hak akses routeRole
-  const sanitizedApiContext = useMemo(() => {
-    const canSeeHpp =
-      routeRole === "OWNER" ||
-      routeRole === "ADMIN" ||
-      routeRole === "MANAGER";
-    const canSeeFinance = routeRole === "OWNER" || routeRole === "ADMIN";
+  // Simpan otomatis riwayat percakapan saat pesan bertambah/berubah
+  useEffect(() => {
+    if (!isStoreHydrated || messages.length === 0) return;
+    saveChatHistory(routeRole, messages);
+  }, [routeRole, messages, isStoreHydrated]);
 
-    const safeProducts = products
-      .filter((p) => p.status === "ACTIVE")
-      .map((p) => ({
-        productId: p.id,
-        sku: p.sku,
-        name: p.name,
-        unit: p.unit,
-        currentStock: p.currentStock,
-        minStock: p.minStock,
-        sellingPrice: p.sellingPrice,
-        ...(canSeeHpp ? { activeWacHpp: p.activeWacHpp } : {}),
-      }));
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, isProcessing]);
 
-    if (!canSeeHpp) {
-      return {
-        businessName: settings.businessName,
-        products: safeProducts,
-        customersCount: customers.length,
-        customers: customers.slice(0, 10).map((c) => ({
-          customerId: c.id,
-          name: c.name,
-        })),
-      };
+  // Bangun Live Snapshot terfilter RBAC dari lib/ai-context.ts
+  const liveSnapshot = useMemo<AiBusinessSnapshot>(
+    () =>
+      buildAiBusinessSnapshot({
+        routeRole,
+        activeUser,
+        settings,
+        kpiSummary,
+        products,
+        customers,
+        suppliers,
+        transactions,
+        stockLogs,
+        referenceDateIso: todayIso,
+      }),
+    [
+      routeRole,
+      activeUser,
+      settings,
+      kpiSummary,
+      products,
+      customers,
+      suppliers,
+      transactions,
+      stockLogs,
+      todayIso,
+    ]
+  );
+
+  // Chip saran dinamis berdasarkan stok kritis & piutang jatuh tempo aktual
+  const dynamicPromptChips = useMemo(
+    () => buildDynamicAiPromptSuggestions(liveSnapshot),
+    [liveSnapshot]
+  );
+
+  // Daftar cakupan RBAC untuk panel kiri
+  // Daftar cakupan RBAC untuk panel kiri
+  const scopeLabels = useMemo(() => {
+    const allowed: string[] = ["Sisa Stok Rak & Harga Jual"];
+    const blocked: string[] = [];
+
+    if (aiPermissions.canSeeCogsAndMargin) {
+      allowed.push("Valuasi Stok (HPP WAC) & Margin");
+    } else {
+      blocked.push("HPP Modal & Margin Kotor");
     }
 
-    if (!canSeeFinance) {
-      return {
-        businessName: settings.businessName,
-        totalGrossRevenue: kpiSummary.totalRevenue,
-        inventoryWacValuation: contextSnapshot.inventoryWacValue,
-        totalReceivables: contextSnapshot.totalReceivables,
-        products: safeProducts,
-      };
+    if (liveSnapshot.receivablesSummary) {
+      allowed.push("Piutang Pelanggan (AR) & Tagih WA");
+    } else {
+      blocked.push("Data Piutang & Saldo Pelanggan");
     }
 
-    return {
-      businessName: settings.businessName,
-      taxName: settings.taxName,
-      taxRate: settings.taxRate,
-      centralCashBalance: kpiSummary.centralCashBalance,
-      totalRevenue: kpiSummary.totalRevenue,
-      totalCogs: kpiSummary.totalCogs,
-      operatingExpenses: kpiSummary.operatingExpenses,
-      netProfit: kpiSummary.netProfit,
-      totalReceivables: contextSnapshot.totalReceivables,
-      totalPayables: contextSnapshot.totalPayables,
-      products: safeProducts,
-      debtors: customers
-        .filter((c) => c.activeReceivableBalance > 0)
-        .map((c) => ({
-          customerId: c.id,
-          name: c.name,
-          activeReceivableBalance: c.activeReceivableBalance,
-        })),
-    };
+    if (liveSnapshot.payablesSummary) {
+      allowed.push("Utang Pemasok (AP) & Draft PO");
+    } else {
+      blocked.push("Purchase Order & Utang Pemasok");
+    }
+
+    if (
+      aiPermissions.canSeeCentralCashBalance ||
+      aiPermissions.canSeeNetProfit
+    ) {
+      allowed.push("Saldo Kas Pusat, OPEX & Laba Bersih");
+    } else {
+      blocked.push("Laba Bersih, OPEX & Kas Terpusat");
+    }
+
+    return { allowed, blocked };
   }, [
-    routeRole,
-    products,
-    customers,
-    settings,
-    kpiSummary,
-    contextSnapshot,
+    aiPermissions,
+    liveSnapshot.receivablesSummary,
+    liveSnapshot.payablesSummary,
   ]);
 
-  // Mesin aturan lokal (Fallback deterministik jika API LLM tidak aktif/offline)
+  // Mesin aturan lokal deterministik berbasis Live Snapshot (Fallback / LOCAL_ONLY)
   const generateLocalFallbackReply = (
     promptText: string,
     nowTime: string
-  ): ChatMessage => {
+  ): Omit<ChatMessage, "id"> => {
     const q = promptText.toLowerCase();
 
     const asksProfitOrCash =
@@ -276,29 +262,35 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
     const asksHppOrPo =
       q.includes("hpp") ||
       q.includes("modal") ||
+      q.includes("margin") ||
       q.includes("purchase order") ||
       q.includes("po ");
 
-    if (asksProfitOrCash && (routeRole === "MANAGER" || routeRole === "STAF")) {
+    if (
+      asksProfitOrCash &&
+      !aiPermissions.canSeeCentralCashBalance &&
+      !aiPermissions.canSeeNetProfit
+    ) {
       return {
-        id: `ai-${Date.now()}`,
         sender: "AI",
         timestamp: nowTime,
+        roleContext: routeRole,
         sourceEngine: "LOCAL",
         content: `Akses ditolak oleh kebijakan RBAC: peran **${roleMeta.label}** tidak memiliki izin melihat rincian Laba Bersih, OPEX, maupun Saldo Kas Terpusat. Silakan hubungi Owner atau Admin Keuangan untuk laporan tersebut.`,
       };
     }
 
-    if (asksHppOrPo && routeRole === "STAF") {
+    if (asksHppOrPo && !aiPermissions.canSeeCogsAndMargin) {
       return {
-        id: `ai-${Date.now()}`,
         sender: "AI",
         timestamp: nowTime,
+        roleContext: routeRole,
         sourceEngine: "LOCAL",
-        content: `Akses dibatasi: peran **${roleMeta.shortTitle}** tidak dapat mengakses nilai HPP modal maupun pembuatan Purchase Order pemasok. Anda tetap dapat memeriksa ketersediaan jumlah fisik stok rak atau mencatat penerimaan barang masuk.`,
+        content: `Akses dibatasi: peran **${roleMeta.shortTitle}** tidak dapat mengakses nilai HPP modal, margin, maupun pembuatan Purchase Order pemasok. Anda tetap dapat memeriksa ketersediaan fisik stok rak atau mencatat penerimaan barang masuk.`,
       };
     }
 
+    // 1. Pencatatan OPEX
     if (
       (q.includes("biaya") ||
         q.includes("listrik") ||
@@ -308,14 +300,15 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
     ) {
       const amountMatch = promptText.replace(/\./g, "").match(/\d{4,}/);
       const nominal = amountMatch ? Number(amountMatch[0]) : 850000;
+      const currentCash = liveSnapshot.financialSummary.centralCashBalance ?? 0;
 
       return {
-        id: `ai-${Date.now()}`,
         sender: "AI",
         timestamp: nowTime,
+        roleContext: routeRole,
         sourceEngine: "LOCAL",
         content:
-          "Saya telah menyiapkan draf pencatatan biaya operasional (OPEX) pada Buku Kas Pusat. Klik Setujui & Eksekusi untuk langsung memperbarui saldo kas:",
+          "Saya telah menyiapkan draf pencatatan biaya operasional (OPEX) pada Buku Kas Pusat. Klik **Setujui & Eksekusi** (atau ubah nominal/metode terlebih dahulu):",
         proposedAction: {
           id: `act-${Date.now()}`,
           type: "RECORD_OPEX",
@@ -323,11 +316,11 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
           targetModuleLabel: "Keuangan & Kas Pusat",
           summary: `Mengurangi saldo kas terpusat sebesar ${formatRupiah(nominal)} dan mencatatnya ke pos beban operasional bulan berjalan.`,
           impactFields: [
-            { label: "Kategori Jurnal", value: "Beban Operasional (OPEX)" },
+            { label: "Kategori Jurnal", value: "Operasional & Utilitas" },
             { label: "Nominal Keluar", value: formatRupiah(nominal) },
             {
               label: "Estimasi Kas Setelahnya",
-              value: formatRupiah((contextSnapshot.centralCash ?? 0) - nominal),
+              value: formatRupiah(currentCash - nominal),
             },
             {
               label: "Otorisator",
@@ -336,24 +329,110 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
           ],
           allowedRoles: ["OWNER", "ADMIN"],
           status: "PENDING",
-          payload: { nominal, note: promptText },
+          payload: {
+            nominal,
+            amount: nominal,
+            category: "Operasional & Utilitas",
+            paymentMethod: "Transfer Bank",
+            note: promptText,
+          },
         },
       };
     }
 
+    // 2. Penagihan WhatsApp Piutang (AR)
+    if (
+      (q.includes("wa") || q.includes("whatsapp") || q.includes("tagih")) &&
+      liveSnapshot.receivablesSummary
+    ) {
+      const ar = liveSnapshot.receivablesSummary;
+      const topInv =
+        ar.unpaidInvoices.find((i) => i.isOverdue) ?? ar.unpaidInvoices[0];
+
+      if (!topInv) {
+        return {
+          sender: "AI",
+          timestamp: nowTime,
+          roleContext: routeRole,
+          sourceEngine: "LOCAL",
+          content:
+            "Seluruh faktur penjualan pelanggan berstatus **LUNAS**. Tidak ada tagihan tempo yang perlu ditagih.",
+        };
+      }
+
+      const waDraft = `Halo ${topInv.partyName}, kami dari ${settings.businessName} ingin mengingatkan tagihan faktur *${topInv.refNumber}* sebesar *${formatRupiah(topInv.grandTotal)}* dengan jatuh tempo *${topInv.dueDate ?? "-"}*. Terima kasih atas kerja samanya.`;
+
+      return {
+        sender: "AI",
+        timestamp: nowTime,
+        roleContext: routeRole,
+        sourceEngine: "LOCAL",
+        content: `Saya menyiapkan pengingat WhatsApp untuk faktur **${topInv.refNumber}** (${topInv.partyName}). Anda dapat menyesuaikan draf pesan sebelum mengirim:`,
+        analyticsCards: [
+          {
+            kind: "OVERDUE_AR_SUMMARY",
+            title: "Ringkasan Piutang Pelanggan (AR)",
+            subtitle: `${ar.unpaidInvoiceCount} faktur aktif • ${ar.overdueInvoiceCount} lewat jatuh tempo`,
+            metrics: [
+              {
+                label: "Total Piutang",
+                value: formatRupiah(ar.totalActiveReceivables),
+                tone: "navy",
+              },
+              {
+                label: "Faktur Lewat Tempo",
+                value: `${ar.overdueInvoiceCount} Faktur`,
+                tone: ar.overdueInvoiceCount > 0 ? "flame" : "emerald",
+              },
+            ],
+            rows: ar.unpaidInvoices.slice(0, 4).map((inv) => ({
+              id: inv.id,
+              primary: `${inv.refNumber} • ${inv.partyName}`,
+              secondary: `Tempo: ${inv.dueDate ?? "-"} • ${formatRupiah(inv.grandTotal)}`,
+              badge: inv.isOverdue ? "LEWAT TEMPO" : "AKTIF",
+            })),
+          },
+        ],
+        proposedAction: {
+          id: `act-wa-${Date.now()}`,
+          type: "SEND_WA_REMINDER",
+          title: `Kirim Pengingat WhatsApp • ${topInv.refNumber}`,
+          targetModuleLabel: "Piutang & WhatsApp",
+          summary: `Membuka WhatsApp Web/App dengan pesan tagihan resmi ke ${topInv.partyName}.`,
+          impactFields: [
+            { label: "Nomor Faktur", value: topInv.refNumber },
+            { label: "Pelanggan", value: topInv.partyName },
+            { label: "Nominal Tagihan", value: formatRupiah(topInv.grandTotal) },
+            { label: "Jatuh Tempo", value: topInv.dueDate ?? "-" },
+          ],
+          allowedRoles: ["OWNER", "ADMIN", "MANAGER"],
+          status: "PENDING",
+          payload: {
+            transactionId: topInv.id,
+            refNumber: topInv.refNumber,
+            customerId: topInv.partyId,
+            customerName: topInv.partyName,
+            customerPhone: topInv.partyPhone,
+            amount: topInv.grandTotal,
+            dueDate: topInv.dueDate,
+            waMessageDraft: waDraft,
+          },
+        },
+      };
+    }
+
+    // 3. Pelunasan Piutang Spesifik (AR)
     if (
       (q.includes("lunasi") || q.includes("pelunasan")) &&
       (routeRole === "OWNER" || routeRole === "ADMIN")
     ) {
-      const debtor =
-        customers.find((c) => c.activeReceivableBalance > 0) ?? customers[0];
-      const settleAmount = debtor?.activeReceivableBalance ?? 0;
+      const topInv = liveSnapshot.receivablesSummary?.unpaidInvoices[0];
 
-      if (!debtor || settleAmount <= 0) {
+      if (!topInv) {
         return {
-          id: `ai-${Date.now()}`,
           sender: "AI",
           timestamp: nowTime,
+          roleContext: routeRole,
           sourceEngine: "LOCAL",
           content:
             "Seluruh tagihan piutang pelanggan saat ini sudah berstatus **LUNAS (Rp 0)**.",
@@ -361,86 +440,239 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
       }
 
       return {
-        id: `ai-${Date.now()}`,
         sender: "AI",
         timestamp: nowTime,
+        roleContext: routeRole,
         sourceEngine: "LOCAL",
-        content: `Ditemukan saldo piutang aktif atas nama **${debtor.name}**. Konfirmasi kartu di bawah untuk mencatat pelunasan penuh dan menambah kas pusat:`,
+        content: `Ditemukan faktur piutang aktif **${topInv.refNumber}** atas nama **${topInv.partyName}**. Konfirmasi kartu di bawah untuk mencatat pelunasan ke kas pusat:`,
         proposedAction: {
           id: `act-${Date.now()}`,
           type: "SETTLE_RECEIVABLE",
-          title: "Pelunasan Piutang Pelanggan (AR)",
+          title: `Pelunasan Faktur ${topInv.refNumber}`,
           targetModuleLabel: "Pelanggan & Keuangan",
-          summary: `Menutup tagihan tempo ${debtor.name} dan menambah likuiditas kas masuk sebesar ${formatRupiah(settleAmount)}.`,
+          summary: `Menutup tagihan tempo ${topInv.partyName} dan menambah likuiditas kas masuk sebesar ${formatRupiah(topInv.grandTotal)}.`,
           impactFields: [
-            { label: "Nama Pelanggan", value: debtor.name },
-            { label: "Nominal Pelunasan", value: formatRupiah(settleAmount) },
-            { label: "Sisa Piutang Baru", value: "Rp 0 (LUNAS)" },
+            { label: "Nomor Faktur", value: topInv.refNumber },
+            { label: "Nama Pelanggan", value: topInv.partyName },
+            {
+              label: "Nominal Pelunasan",
+              value: formatRupiah(topInv.grandTotal),
+            },
             {
               label: "Dampak Kas Pusat",
-              value: `+${formatRupiah(settleAmount)}`,
+              value: `+${formatRupiah(topInv.grandTotal)}`,
             },
           ],
           allowedRoles: ["OWNER", "ADMIN"],
           status: "PENDING",
-          payload: { customerId: debtor.id, amount: settleAmount },
-        },
-      };
-    }
-
-    if (q.includes("po") || q.includes("restock")) {
-      const targetSku = contextSnapshot.lowStock[0] ?? products[0];
-      const qtyMatch = promptText.match(
-        /\b(\d{1,4})\s*(unit|pcs|dus|box|pack)?\b/i
-      );
-      const restockQty = qtyMatch ? Math.max(1, Number(qtyMatch[1])) : 25;
-      const unitCost = targetSku?.activeWacHpp || 50000;
-      const estCost = unitCost * restockQty;
-
-      return {
-        id: `ai-${Date.now()}`,
-        sender: "AI",
-        timestamp: nowTime,
-        sourceEngine: "LOCAL",
-        content: `SKU **${targetSku?.name ?? "Produk Utama"}** siap ditambahkan ke Purchase Order sebanyak **${restockQty} ${targetSku?.unit ?? "unit"}**. Eksekusi akan langsung menambah stok dan menghitung ulang HPP WAC:`,
-        proposedAction: {
-          id: `act-${Date.now()}`,
-          type: "DRAFT_RESTOCK_PO",
-          title: "Eksekusi Purchase Order (Restock WAC)",
-          targetModuleLabel: "Pemasok & Inventori",
-          summary: `Menambah stok fisik ${targetSku?.name ?? "produk"} dan memperbarui kalkulasi HPP Weighted Average Cost.`,
-          impactFields: [
-            {
-              label: "SKU Produk",
-              value: `${targetSku?.sku ?? "SKU-01"} — ${targetSku?.name ?? "Produk"}`,
-            },
-            {
-              label: "Kuantitas PO",
-              value: `+${restockQty} ${targetSku?.unit ?? "unit"}`,
-            },
-            { label: "Estimasi Nilai PO", value: formatRupiah(estCost) },
-            {
-              label: "Proyeksi Stok Akhir",
-              value: `${(targetSku?.currentStock ?? 0) + restockQty} ${targetSku?.unit ?? "unit"}`,
-            },
-          ],
-          allowedRoles: ["OWNER", "ADMIN", "MANAGER"],
-          status: "PENDING",
           payload: {
-            productId: targetSku?.id,
-            qty: restockQty,
-            unitCost,
+            transactionId: topInv.id,
+            refNumber: topInv.refNumber,
+            customerId: topInv.partyId,
+            customerName: topInv.partyName,
+            amount: topInv.grandTotal,
+            paymentMethod: "Transfer Bank",
           },
         },
       };
     }
 
+    // 4. Audit Margin & Simulasi Harga Jual
+    if (
+      (q.includes("margin") || q.includes("harga")) &&
+      aiPermissions.canSeeCogsAndMargin
+    ) {
+      const sortedMargin = [...liveSnapshot.inventorySummary.allActiveProducts]
+        .filter((p) => typeof p.grossMarginPercent === "number")
+        .sort(
+          (a, b) => (a.grossMarginPercent ?? 0) - (b.grossMarginPercent ?? 0)
+        );
+      const lowest = sortedMargin[0];
+
+      const analyticsCards: AiAnalyticsCard[] = [
+        {
+          kind: "MARGIN_SIMULATION",
+          title: "Audit Margin Kotor SKU (HPP WAC)",
+          subtitle: "Diurutkan dari persentase margin kotor terendah",
+          metrics: [
+            {
+              label: "Laba Kotor",
+              value: formatRupiah(
+                liveSnapshot.financialSummary.grossProfit ?? 0
+              ),
+              tone: "emerald",
+            },
+            {
+              label: "Valuasi Stok WAC",
+              value: formatRupiah(
+                liveSnapshot.inventorySummary.totalInventoryValuation ?? 0
+              ),
+              tone: "navy",
+            },
+          ],
+          rows: sortedMargin.slice(0, 5).map((p) => ({
+            id: p.id,
+            primary: `${p.name} (${p.sku})`,
+            secondary: `Jual ${formatRupiah(p.sellingPrice)} • HPP ${formatRupiah(p.wacHpp ?? 0)}`,
+            badge: `Margin ${p.grossMarginPercent ?? 0}%`,
+          })),
+        },
+      ];
+
+      let proposedAction: AiProposedAction | undefined;
+      if (
+        lowest &&
+        (lowest.grossMarginPercent ?? 100) < 35 &&
+        (routeRole === "OWNER" || routeRole === "MANAGER")
+      ) {
+        const hpp = lowest.wacHpp ?? 0;
+        const recommendedPrice = Math.ceil(hpp / 0.65 / 500) * 500;
+        if (recommendedPrice > lowest.sellingPrice) {
+          proposedAction = {
+            id: `act-price-${Date.now()}`,
+            type: "ADJUST_SELLING_PRICE",
+            title: `Optimasi Harga Jual • ${lowest.name}`,
+            targetModuleLabel: "Katalog Produk",
+            summary: `Menyesuaikan harga jual ${lowest.name} agar margin kotor mencapai target sehat ~35%.`,
+            impactFields: [
+              { label: "SKU Produk", value: `${lowest.sku} • ${lowest.name}` },
+              { label: "Harga Lama", value: formatRupiah(lowest.sellingPrice) },
+              {
+                label: "Rekomendasi Baru",
+                value: formatRupiah(recommendedPrice),
+              },
+              { label: "HPP WAC Aktif", value: formatRupiah(hpp) },
+            ],
+            allowedRoles: ["OWNER", "MANAGER"],
+            status: "PENDING",
+            payload: {
+              productId: lowest.id,
+              productSku: lowest.sku,
+              productName: lowest.name,
+              currentSellingPrice: lowest.sellingPrice,
+              recommendedSellingPrice: recommendedPrice,
+              currentWacCost: hpp,
+            },
+          };
+        }
+      }
+
+      return {
+        sender: "AI",
+        timestamp: nowTime,
+        roleContext: routeRole,
+        sourceEngine: "LOCAL",
+        content: lowest
+          ? `Audit margin selesai. SKU dengan margin terendah saat ini adalah **${lowest.name}** (**${lowest.grossMarginPercent}%**).`
+          : "Seluruh SKU aktif memiliki margin laba kotor yang sehat.",
+        analyticsCards,
+        proposedAction,
+      };
+    }
+
+    // 5. Draft PO Restock (Single & Multi-SKU Stok Kritis)
+    if (
+      (q.includes("po") || q.includes("restock")) &&
+      (routeRole === "OWNER" || routeRole === "ADMIN" || routeRole === "MANAGER")
+    ) {
+      const critical = liveSnapshot.inventorySummary.criticalProducts;
+      const supplier = liveSnapshot.payablesSummary?.suppliers[0] ?? suppliers[0];
+      const poTargets =
+        critical.length > 0
+          ? critical
+          : liveSnapshot.inventorySummary.allActiveProducts.slice(0, 1);
+
+      const poItems = poTargets.map((item) => {
+        const qty = Math.max(item.minStock * 2 - item.currentStock, 20);
+        const unitCost =
+          item.wacHpp && item.wacHpp > 0
+            ? item.wacHpp
+            : Math.round(item.sellingPrice * 0.65);
+        return {
+          productId: item.id,
+          sku: item.sku,
+          productName: item.name,
+          unit: item.unit,
+          currentStock: item.currentStock,
+          minStock: item.minStock,
+          quantity: qty,
+          unitCost,
+        };
+      });
+
+      const estCost = poItems.reduce(
+        (sum, i) => sum + i.quantity * i.unitCost,
+        0
+      );
+
+      return {
+        sender: "AI",
+        timestamp: nowTime,
+        roleContext: routeRole,
+        sourceEngine: "LOCAL",
+        content: `Draf Purchase Order untuk **${poItems.length} SKU** ke **${supplier?.name ?? "Pemasok Utama"}** siap dieksekusi. Anda dapat mengubah kuantitas atau termin pembayaran sebelum menyetujui:`,
+        analyticsCards:
+          critical.length > 0
+            ? [
+                {
+                  kind: "CRITICAL_STOCK",
+                  title: "Daftar SKU Stok Kritis",
+                  subtitle: `${critical.length} produk menyentuh batas stok minimum`,
+                  metrics: [
+                    {
+                      label: "SKU Kritis",
+                      value: `${critical.length} Item`,
+                      tone: "flame",
+                    },
+                    {
+                      label: "Stok Kosong",
+                      value: `${liveSnapshot.inventorySummary.outOfStockCount} Item`,
+                      tone: "amber",
+                    },
+                  ],
+                  rows: critical.map((c) => ({
+                    id: c.id,
+                    primary: `${c.name} (${c.sku})`,
+                    secondary: `Sisa ${c.currentStock} ${c.unit} • Min. ${c.minStock} ${c.unit}`,
+                    badge: c.currentStock <= 0 ? "HABIS" : "MENIPIS",
+                  })),
+                },
+              ]
+            : undefined,
+        proposedAction: {
+          id: `act-${Date.now()}`,
+          type: poItems.length > 1 ? "CREATE_MULTI_PO" : "DRAFT_RESTOCK_PO",
+          title: `Eksekusi Purchase Order (${poItems.length} SKU)`,
+          targetModuleLabel: "Pemasok & Inventori",
+          summary: `Menerbitkan PO ke ${supplier?.name ?? "pemasok"} dan memperbarui stok serta HPP Weighted Average Cost secara otomatis.`,
+          impactFields: [
+            {
+              label: "Pemasok Tujuan",
+              value: supplier?.name ?? "Pemasok Utama",
+            },
+            { label: "Total Item PO", value: `${poItems.length} SKU` },
+            { label: "Estimasi Nilai PO", value: formatRupiah(estCost) },
+            { label: "Termin Default", value: "TEMPO" },
+          ],
+          allowedRoles: ["OWNER", "ADMIN", "MANAGER"],
+          status: "PENDING",
+          payload: {
+            supplierId: supplier?.id,
+            supplierName: supplier?.name,
+            paymentTerm: "TEMPO",
+            poItems,
+          },
+        },
+      };
+    }
+
+    // 6. Stock Opname
     if (q.includes("opname") && routeRole !== "STAF") {
       const sampleSku = products[0];
       return {
-        id: `ai-${Date.now()}`,
         sender: "AI",
         timestamp: nowTime,
+        roleContext: routeRole,
         sourceEngine: "LOCAL",
         content:
           "Saya telah menyiapkan lembar verifikasi Stock Opname untuk dicatat langsung ke Kartu Stok:",
@@ -464,24 +696,31 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
           ],
           allowedRoles: ["OWNER", "ADMIN", "MANAGER"],
           status: "PENDING",
-          payload: { productId: sampleSku?.id, qty: 0 },
+          payload: {
+            productId: sampleSku?.id,
+            qty: 0,
+            physicalStock: sampleSku?.currentStock ?? 0,
+            note: `Audit Stock Opname via AI oleh ${activeUser.fullName}`,
+          },
         },
       };
     }
 
+    // 7. Penerimaan Barang Masuk (Semua Peran termasuk Staf)
     if (
       q.includes("penerimaan") ||
       q.includes("barang masuk") ||
       q.includes("terima barang")
     ) {
-      const targetSku = contextSnapshot.lowStock[0] ?? products[0];
+      const targetSku =
+        liveSnapshot.inventorySummary.criticalProducts[0] ?? products[0];
       const qtyMatch = promptText.match(/\b(\d{1,4})\b/);
       const inboundQty = qtyMatch ? Math.max(1, Number(qtyMatch[1])) : 20;
 
       return {
-        id: `ai-${Date.now()}`,
         sender: "AI",
         timestamp: nowTime,
+        roleContext: routeRole,
         sourceEngine: "LOCAL",
         content:
           "Form pencatatan fisik barang masuk siap dieksekusi ke Kartu Stok gudang:",
@@ -508,11 +747,16 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
           ],
           allowedRoles: ["OWNER", "ADMIN", "MANAGER", "STAF"],
           status: "PENDING",
-          payload: { productId: targetSku?.id, qty: inboundQty },
+          payload: {
+            productId: targetSku?.id,
+            qty: inboundQty,
+            note: `Penerimaan fisik gudang oleh ${activeUser.fullName}`,
+          },
         },
       };
     }
 
+    // 8. Registrasi Pelanggan Baru (Semua Peran termasuk Staf)
     if (q.includes("pelanggan") || q.includes("daftarkan")) {
       const nameMatch = promptText.match(/atas nama\s+(.+)$/i);
       const extractedName = nameMatch
@@ -520,9 +764,9 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
         : "CV Mitra Sejahtera";
 
       return {
-        id: `ai-${Date.now()}`,
         sender: "AI",
         timestamp: nowTime,
+        roleContext: routeRole,
         sourceEngine: "LOCAL",
         content:
           "Draf kontak pelanggan baru siap ditambahkan ke direktori kasir POS:",
@@ -545,42 +789,44 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
           status: "PENDING",
           payload: {
             customerName: extractedName,
-            customerCategory: "Mitra Reguler",
+            customerPhone: "0812-4400-8899",
+            note: "Makassar, Sulawesi Selatan",
           },
         },
       };
     }
 
+    // 9. Ringkasan Kontekstual per Peran
     if (routeRole === "OWNER" || routeRole === "ADMIN") {
       return {
-        id: `ai-${Date.now()}`,
         sender: "AI",
         timestamp: nowTime,
+        roleContext: routeRole,
         sourceEngine: "LOCAL",
-        content: `Ringkasan real-time **${settings.businessName}** (${roleMeta.shortTitle} View):\n• **Saldo Kas Terpusat:** ${formatRupiah(contextSnapshot.centralCash ?? 0)}\n• **Omzet Bulan Ini:** ${formatRupiah(kpiSummary.totalRevenue)} | **Laba Bersih:** ${formatRupiah(contextSnapshot.netProfit ?? 0)}\n• **Piutang Pelanggan (AR):** ${formatRupiah(contextSnapshot.totalReceivables)} | **Utang Pemasok (AP):** ${formatRupiah(contextSnapshot.totalPayables)}\n• **Peringatan Stok:** Terdapat **${contextSnapshot.lowStock.length} SKU** berada di batas stok minimum.`,
+        content: `Ringkasan real-time **${settings.businessName}** (${roleMeta.shortTitle} View):\n• **Saldo Kas Terpusat:** ${formatRupiah(liveSnapshot.financialSummary.centralCashBalance ?? 0)}\n• **Omzet Bulan Ini:** ${formatRupiah(liveSnapshot.financialSummary.totalRevenue ?? 0)} | **Laba Bersih:** ${formatRupiah(liveSnapshot.financialSummary.netProfit ?? 0)}\n• **Piutang Pelanggan (AR):** ${formatRupiah(liveSnapshot.receivablesSummary?.totalActiveReceivables ?? 0)} | **Utang Pemasok (AP):** ${formatRupiah(liveSnapshot.payablesSummary?.totalActivePayables ?? 0)}\n• **Peringatan Stok:** Terdapat **${liveSnapshot.inventorySummary.criticalStockCount} SKU** berada di batas stok minimum.`,
       };
     }
 
     if (routeRole === "MANAGER") {
       return {
-        id: `ai-${Date.now()}`,
         sender: "AI",
         timestamp: nowTime,
+        roleContext: routeRole,
         sourceEngine: "LOCAL",
-        content: `Ringkasan Operasional & Gudang (${roleMeta.shortTitle} View):\n• **Omzet Penjualan Kotor:** ${formatRupiah(kpiSummary.totalRevenue)}\n• **Valuasi Aset Stok (HPP WAC):** ${formatRupiah(contextSnapshot.inventoryWacValue)}\n• **Prioritas Restock:** Terdapat **${contextSnapshot.lowStock.length} SKU** menyentuh stok minimum (${contextSnapshot.lowStock.map((s) => s.name).join(", ") || "semua aman"}).`,
+        content: `Ringkasan Operasional & Gudang (${roleMeta.shortTitle} View):\n• **Omzet Penjualan Kotor:** ${formatRupiah(liveSnapshot.financialSummary.totalRevenue ?? 0)}\n• **Valuasi Aset Stok (HPP WAC):** ${formatRupiah(liveSnapshot.inventorySummary.totalInventoryValuation ?? 0)}\n• **Prioritas Restock:** Terdapat **${liveSnapshot.inventorySummary.criticalStockCount} SKU** menyentuh stok minimum (${liveSnapshot.inventorySummary.criticalProducts.map((s) => s.name).join(", ") || "semua aman"}).`,
       };
     }
 
     const lowNames =
-      contextSnapshot.lowStock
+      liveSnapshot.inventorySummary.criticalProducts
         .map((s) => `${s.name} (sisa ${s.currentStock} ${s.unit})`)
         .join(", ") || "Semua stok rak dalam kondisi aman.";
     return {
-      id: `ai-${Date.now()}`,
       sender: "AI",
       timestamp: nowTime,
+      roleContext: routeRole,
       sourceEngine: "LOCAL",
-      content: `Status Kesiapan Kasir & Rak (${roleMeta.shortTitle} View):\n• **Total Produk Siap Jual:** ${products.filter((p) => p.status === "ACTIVE").length} SKU aktif\n• **Info Stok Menipis:** ${lowNames}\n• **Pelanggan Terdaftar:** ${customers.length} kontak siap dipilih di layar POS.`,
+      content: `Status Kesiapan Kasir & Rak (${roleMeta.shortTitle} View):\n• **Total Produk Siap Jual:** ${liveSnapshot.inventorySummary.totalActiveSku} SKU aktif\n• **Info Stok Menipis:** ${lowNames}\n• **Pelanggan Terdaftar:** ${customers.length} kontak siap dipilih di layar POS.`,
     };
   };
 
@@ -588,25 +834,27 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
     const text = (customText ?? inputValue).trim();
     if (!text || isProcessing) return;
 
-    const nowTime = new Date().toLocaleTimeString("id-ID", {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    const nowTime = getClockTime();
+    const userMsgId = `usr-${Date.now()}`;
+    const aiMsgId = `ai-${Date.now() + 1}`;
 
     const userMsg: ChatMessage = {
-      id: `usr-${Date.now()}`,
+      id: userMsgId,
       sender: "USER",
       content: text,
       timestamp: nowTime,
+      roleContext: routeRole,
     };
 
-    const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
+    const historyPayload = messages.slice(-6).map((m) => ({
+      sender: m.sender,
+      content: m.content,
+    }));
+
+    setMessages((prev) => [...prev, userMsg]);
     setInputValue("");
     setOrbState("THINKING");
     setIsProcessing(true);
-
-    let finalReply: ChatMessage | null = null;
 
     if (enginePreference === "AUTO") {
       try {
@@ -615,98 +863,199 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             message: text,
-            history: nextHistory.map((m) => ({
-              sender: m.sender,
-              content: m.content,
-            })),
+            history: historyPayload,
             routeRole,
             actorName: activeUser.fullName,
-            contextSnapshot: sanitizedApiContext,
+            contextSnapshot: liveSnapshot,
+            stream: true,
           }),
         });
 
+        const contentType = res.headers.get("content-type") ?? "";
+
+        // Jalur 1: Streaming SSE dari /api/ai/chat
+        if (res.ok && contentType.includes("text/event-stream") && res.body) {
+          setActiveEngineStatus("LLM");
+          setOrbState("SPEAKING");
+
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: aiMsgId,
+              sender: "AI",
+              content: "",
+              timestamp: nowTime,
+              roleContext: routeRole,
+              sourceEngine: "LLM",
+            },
+          ]);
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          let accumulatedText = "";
+          let hasAction = false;
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+            const chunks = buffer.split("\n\n");
+            buffer = chunks.pop() ?? "";
+
+            for (const chunk of chunks) {
+              const line = chunk.trim();
+              if (!line.startsWith("data:")) continue;
+              const jsonPayload = line.slice(5).trim();
+              if (!jsonPayload) continue;
+
+              try {
+                const packet = JSON.parse(jsonPayload) as {
+                  type: "text" | "meta" | "done";
+                  delta?: string;
+                  provider?: string;
+                  analyticsCards?: AiAnalyticsCard[];
+                  proposedAction?: AiProposedAction | null;
+                };
+
+                if (packet.type === "text" && packet.delta) {
+                  accumulatedText += packet.delta;
+                  setMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === aiMsgId ? { ...m, content: accumulatedText } : m
+                    )
+                  );
+                } else if (packet.type === "meta") {
+                  if (packet.provider) {
+                    setActiveProviderName(packet.provider);
+                  }
+                  if (packet.proposedAction) {
+                    hasAction = true;
+                  }
+                  setMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === aiMsgId
+                        ? {
+                            ...m,
+                            providerName: packet.provider,
+                            analyticsCards: packet.analyticsCards ?? undefined,
+                            proposedAction: packet.proposedAction ?? undefined,
+                          }
+                        : m
+                    )
+                  );
+                }
+              } catch {
+                // Abaikan potongan JSON SSE yang belum utuh
+              }
+            }
+          }
+
+          setIsProcessing(false);
+          setOrbState(hasAction ? "ACTION_READY" : "IDLE");
+          return;
+        }
+
+        // Jalur 2: Respons JSON Non-Stream dari LLM
         if (res.ok) {
           const data = await res.json();
           if (data?.mode === "LLM" && typeof data.reply === "string") {
             setActiveEngineStatus("LLM");
             setActiveProviderName(data.provider ?? "LLM");
-            finalReply = {
-              id: `ai-llm-${Date.now()}`,
+
+            const llmReply: ChatMessage = {
+              id: aiMsgId,
               sender: "AI",
               content: data.reply,
               timestamp: nowTime,
+              roleContext: routeRole,
               sourceEngine: "LLM",
+              providerName: data.provider,
+              analyticsCards: data.analyticsCards ?? undefined,
               proposedAction: data.proposedAction ?? undefined,
             };
+
+            setMessages((prev) => [...prev, llmReply]);
+            setIsProcessing(false);
+            setOrbState(llmReply.proposedAction ? "ACTION_READY" : "SPEAKING");
+            setTimeout(() => {
+              setOrbState((prev) =>
+                prev === "ACTION_READY" ? "ACTION_READY" : "IDLE"
+              );
+            }, 2200);
+            return;
           }
         }
       } catch {
-        // Kegagalan jaringan otomatis ditangani oleh fallback lokal di bawah
+        // Kegagalan jaringan atau API Key belum diisi otomatis dialihkan ke Local Engine
       }
     }
 
-    if (!finalReply) {
-      setActiveEngineStatus("LOCAL");
-      setActiveProviderName(null);
-      finalReply = generateLocalFallbackReply(text, nowTime);
-    }
+    // Jalur 3: Fallback Rule-Engine Lokal berbasis Live Snapshot RBAC
+    setActiveEngineStatus("LOCAL");
+    setActiveProviderName(null);
+    const localReply = generateLocalFallbackReply(text, nowTime);
 
-    setMessages((prev) => [...prev, finalReply!]);
+    setMessages((prev) => [...prev, { id: aiMsgId, ...localReply }]);
     setIsProcessing(false);
-    setOrbState(finalReply.proposedAction ? "ACTION_READY" : "SPEAKING");
+    setOrbState(localReply.proposedAction ? "ACTION_READY" : "SPEAKING");
 
     setTimeout(() => {
       setOrbState((prev) => (prev === "ACTION_READY" ? "ACTION_READY" : "IDLE"));
     }, 2200);
   };
 
-  const handleConfirmAction = (action: AiProposedAction) => {
-    const result = executeAiAction(action);
-    const nowTime = new Date().toLocaleTimeString("id-ID", {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+  const handleConfirmAction = useCallback(
+    (editedAction: AiProposedAction): AiExecutionResult => {
+      const result = executeAiAction(editedAction);
+      const nowTime = getClockTime();
 
-    if (!result.success) {
+      if (!result.success) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `ai-err-${Date.now()}`,
+            sender: "AI",
+            timestamp: nowTime,
+            roleContext: routeRole,
+            content: `Eksekusi dibatalkan: ${result.message}`,
+          },
+        ]);
+        setOrbState("IDLE");
+        return result;
+      }
+
       setMessages((prev) => [
-        ...prev,
+        ...prev.map((msg) =>
+          msg.proposedAction?.id === editedAction.id
+            ? {
+                ...msg,
+                proposedAction: {
+                  ...editedAction,
+                  status: "EXECUTED" as const,
+                  executedRefNumber: result.refNumber,
+                },
+              }
+            : msg
+        ),
         {
-          id: `ai-err-${Date.now()}`,
+          id: `ai-done-${Date.now()}`,
           sender: "AI",
           timestamp: nowTime,
-          content: `Eksekusi dibatalkan: ${result.message}`,
+          roleContext: routeRole,
+          content: `Eksekusi berhasil: ${result.message}`,
         },
       ]);
-      setOrbState("IDLE");
-      return;
-    }
 
-    setMessages((prev) => [
-      ...prev.map((msg) =>
-        msg.proposedAction?.id === action.id
-          ? {
-              ...msg,
-              proposedAction: {
-                ...msg.proposedAction,
-                status: "CONFIRMED" as const,
-                executionNote: result.message,
-              },
-            }
-          : msg
-      ),
-      {
-        id: `ai-done-${Date.now()}`,
-        sender: "AI",
-        timestamp: nowTime,
-        content: `Eksekusi berhasil: ${result.message}`,
-      },
-    ]);
+      setOrbState("SPEAKING");
+      setTimeout(() => setOrbState("IDLE"), 1600);
+      return result;
+    },
+    [executeAiAction, routeRole]
+  );
 
-    setOrbState("SPEAKING");
-    setTimeout(() => setOrbState("IDLE"), 1600);
-  };
-
-  const handleRejectAction = (actionId: string) => {
+  const handleRejectAction = useCallback((actionId: string) => {
     setMessages((prev) =>
       prev.map((msg) =>
         msg.proposedAction?.id === actionId
@@ -718,17 +1067,21 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
       )
     );
     setOrbState("IDLE");
-  };
+  }, []);
 
   const handleResetSession = () => {
+    if (typeof window !== "undefined") {
+      window.localStorage.removeItem(`${CHAT_STORAGE_PREFIX}${routeRole}`);
+    }
     setOrbState("IDLE");
     setIsProcessing(false);
     setMessages([
       {
-        id: `welcome-${Date.now()}`,
+        id: `welcome-${routeRole}-${Date.now()}`,
         sender: "AI",
-        content: aiConfig.greeting,
+        content: ROLE_GREETING[routeRole],
         timestamp: "Baru saja",
+        roleContext: routeRole,
       },
     ]);
   };
@@ -751,8 +1104,11 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
             AI Business Assistant
           </h1>
           <p className="mt-1 text-xs leading-relaxed text-sulo-navy/65">
-            Terhubung langsung dengan state operasional untuk peran{" "}
-            <strong className="text-sulo-navy">{roleMeta.label}</strong>.
+            Terhubung langsung dengan{" "}
+            <strong className="text-sulo-navy">
+              {liveSnapshot.inventorySummary.totalActiveSku} SKU aktif
+            </strong>{" "}
+            untuk peran <strong className="text-sulo-navy">{roleMeta.label}</strong>.
           </p>
 
           {/* Indikator & Pengalih Mode LLM vs Lokal */}
@@ -819,7 +1175,7 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
             <p className="text-[10px] font-extrabold uppercase tracking-wider text-sulo-navy/50">
               Data & Mutasi Diizinkan
             </p>
-            {aiConfig.allowedScopeLabels.map((label) => (
+            {scopeLabels.allowed.map((label) => (
               <div
                 key={label}
                 className="flex items-center gap-2 text-sulo-navy/85"
@@ -830,12 +1186,12 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
             ))}
           </div>
 
-          {aiConfig.blockedScopeLabels.length > 0 && (
+          {scopeLabels.blocked.length > 0 && (
             <div className="mt-4 space-y-2 border-t border-sulo-navy/10 pt-3">
               <p className="text-[10px] font-extrabold uppercase tracking-wider text-sulo-navy/50">
                 Terisolasi / Diblokir
               </p>
-              {aiConfig.blockedScopeLabels.map((blocked) => (
+              {scopeLabels.blocked.map((blocked) => (
                 <div
                   key={blocked}
                   className="flex items-center gap-2 text-sulo-navy/60"
@@ -852,7 +1208,7 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
       {/* Kolom Kanan: Ruang Percakapan & Kartu Konfirmasi */}
       <GlassCard
         variant="card"
-        className="flex min-h-[560px] flex-col justify-between p-5 lg:col-span-8"
+        className="flex min-h-[580px] flex-col justify-between p-5 lg:col-span-8"
       >
         <div className="flex items-center justify-between border-b border-sulo-navy/10 pb-3.5">
           <div>
@@ -860,7 +1216,7 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
               Konsol Analisis & Eksekusi Operasional
             </h2>
             <p className="text-[11px] text-sulo-navy/60">
-              Persetujuan pada Kartu Konfirmasi langsung memperbarui kas, stok, atau pelanggan.
+              Sesuaikan parameter atau klik Setujui pada Kartu Konfirmasi untuk langsung memperbarui sistem.
             </p>
           </div>
 
@@ -874,7 +1230,7 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
           </button>
         </div>
 
-        <div className="my-4 max-h-[420px] flex-1 space-y-4 overflow-y-auto pr-1">
+        <div className="my-4 max-h-[440px] flex-1 space-y-4 overflow-y-auto pr-1">
           {messages.map((msg) => {
             const isUser = msg.sender === "USER";
             return (
@@ -905,12 +1261,92 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
                       : "border border-sulo-navy/10 bg-white/90 text-sulo-navy shadow-2xs"
                   }`}
                 >
-                  <div className="whitespace-pre-line">{msg.content}</div>
+                  <div className="whitespace-pre-line">
+                    {msg.content || "Menganalisis snapshot bisnis..."}
+                  </div>
 
-                  {msg.proposedAction && (
+                  {/* Render Kartu Analitik Terstruktur (analyticsCards) */}
+                  {!isUser &&
+                    Array.isArray(msg.analyticsCards) &&
+                    msg.analyticsCards.length > 0 && (
+                      <div className="mt-3 space-y-2.5">
+                        {msg.analyticsCards.map((card, cIdx) => (
+                          <div
+                            key={`${msg.id}-card-${cIdx}`}
+                            className="rounded-xl border border-sulo-navy/15 bg-sulo-navy/[0.02] p-3"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div>
+                                <div className="text-xs font-extrabold text-sulo-navy">
+                                  {card.title}
+                                </div>
+                                {card.subtitle && (
+                                  <div className="text-[10px] text-sulo-navy/60">
+                                    {card.subtitle}
+                                  </div>
+                                )}
+                              </div>
+                              <span className="rounded bg-sulo-amber/20 px-2 py-0.5 text-[9px] font-extrabold text-sulo-navy">
+                                LIVE DATA
+                              </span>
+                            </div>
+
+                            <div className="mt-2.5 grid grid-cols-2 gap-2">
+                              {card.metrics.map((metric, mIdx) => (
+                                <div
+                                  key={`${metric.label}-${mIdx}`}
+                                  className="rounded-lg border border-sulo-navy/10 bg-white px-2.5 py-1.5"
+                                >
+                                  <div className="text-[9px] font-bold uppercase text-sulo-navy/50">
+                                    {metric.label}
+                                  </div>
+                                  <div
+                                    className={`text-xs font-extrabold ${
+                                      metric.tone === "flame"
+                                        ? "text-sulo-flame"
+                                        : metric.tone === "emerald"
+                                          ? "text-emerald-700"
+                                          : "text-sulo-navy"
+                                    }`}
+                                  >
+                                    {metric.value}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+
+                            {Array.isArray(card.rows) && card.rows.length > 0 && (
+                              <div className="mt-2.5 divide-y divide-sulo-navy/10 rounded-lg border border-sulo-navy/10 bg-white">
+                                {card.rows.map((row) => (
+                                  <div
+                                    key={row.id}
+                                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="truncate font-bold text-sulo-navy">
+                                        {row.primary}
+                                      </div>
+                                      <div className="truncate text-[10px] text-sulo-navy/60">
+                                        {row.secondary}
+                                      </div>
+                                    </div>
+                                    <span className="shrink-0 rounded-full bg-sulo-flame/10 px-2 py-0.5 text-[9px] font-extrabold text-sulo-flame">
+                                      {row.badge}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                  {/* Render Kartu Konfirmasi Human-in-the-Loop dengan Parameter Editable */}
+                  {!isUser && msg.proposedAction && (
                     <AiConfirmationCard
                       action={msg.proposedAction}
-                      routeRole={routeRole}
+                      activeRole={routeRole}
                       onConfirm={handleConfirmAction}
                       onReject={handleRejectAction}
                     />
@@ -926,7 +1362,9 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
                     <span>{msg.timestamp}</span>
                     {!isUser && msg.sourceEngine && (
                       <span className="font-mono uppercase">
-                        {msg.sourceEngine === "LLM" ? "LLM API" : "Local Engine"}
+                        {msg.sourceEngine === "LLM"
+                          ? `LLM • ${msg.providerName ?? "API"}`
+                          : "Local Engine"}
                       </span>
                     )}
                   </div>
@@ -941,19 +1379,25 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
               <span>SULO Neural Core sedang menganalisis konteks...</span>
             </div>
           )}
+          <div ref={chatEndRef} />
         </div>
 
         <div className="border-t border-sulo-navy/10 pt-3.5">
           <div className="mb-2.5 flex flex-wrap gap-1.5">
-            {aiConfig.quickPrompts.map((prompt) => (
+            {dynamicPromptChips.map((chip) => (
               <button
-                key={prompt}
+                key={chip.id}
                 type="button"
                 disabled={isProcessing}
-                onClick={() => handleSendMessage(prompt)}
-                className="rounded-full border border-sulo-navy/15 bg-white/85 px-3 py-1 text-[11px] font-semibold text-sulo-navy transition hover:border-sulo-flame/50 hover:bg-sulo-flame/[0.06] hover:text-sulo-flame disabled:opacity-50"
+                onClick={() => void handleSendMessage(chip.prompt)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-sulo-navy/15 bg-white/85 px-3 py-1 text-[11px] font-semibold text-sulo-navy transition hover:border-sulo-flame/50 hover:bg-sulo-flame/[0.06] hover:text-sulo-flame disabled:opacity-50"
               >
-                {prompt}
+                {chip.badge && (
+                  <span className="rounded-full bg-sulo-flame/15 px-1.5 py-0.2 text-[9px] font-extrabold text-sulo-flame">
+                    {chip.badge}
+                  </span>
+                )}
+                <span>{chip.label}</span>
               </button>
             ))}
           </div>
@@ -961,7 +1405,7 @@ export function AiAssistantModuleView({ routeRole }: { routeRole: UserRole }) {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              handleSendMessage();
+              void handleSendMessage();
             }}
             className="flex items-center gap-2"
           >

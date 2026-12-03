@@ -1,4 +1,5 @@
 // src/lib/rbac.ts
+import type { AiActionType } from "@/store/types";
 
 export type UserRole = "OWNER" | "ADMIN" | "MANAGER" | "STAF";
 
@@ -145,6 +146,103 @@ export const POS_ROLE_PERMISSIONS: Record<UserRole, PosPermissionSet> = {
     canSeeHppMargin: false,
     canVoidInvoice: false,
     canPartialReturn: true,
+  },
+};
+
+export interface AiRolePermissions {
+  canUseAssistant: boolean;
+  /** Melihat Saldo Kas Terpusat & arus kas operasional */
+  canSeeCentralCashBalance: boolean;
+  /** Melihat Laba Bersih Akrual (khusus Owner) */
+  canSeeNetProfit: boolean;
+  /** Melihat Beban Operasional (OPEX) */
+  canSeeOperatingExpenses: boolean;
+  /** Melihat Harga Modal (HPP WAC) & Laba Kotor per SKU */
+  canSeeCogsAndMargin: boolean;
+  /** Melihat Piutang Pelanggan (AR) & membuat pengingat WA */
+  canSeeCustomerReceivables: boolean;
+  /** Melihat Utang Pemasok (AP) */
+  canSeeSupplierPayables: boolean;
+  /** Daftar aksi terstruktur yang diizinkan untuk dieksekusi oleh peran ini */
+  allowedActionTypes: readonly AiActionType[];
+  roleScopeLabel: string;
+  restrictedTopicsNote: string;
+}
+
+export const AI_ROLE_PERMISSIONS: Record<UserRole, AiRolePermissions> = {
+  OWNER: {
+    canUseAssistant: true,
+    canSeeCentralCashBalance: true,
+    canSeeNetProfit: true,
+    canSeeOperatingExpenses: true,
+    canSeeCogsAndMargin: true,
+    canSeeCustomerReceivables: true,
+    canSeeSupplierPayables: true,
+    allowedActionTypes: [
+      "CREATE_DRAFT_PO",
+      "CREATE_MULTI_PO",
+      "RECORD_CASH_EXPENSE",
+      "SETTLE_SPECIFIC_AR",
+      "SETTLE_PAYABLE",
+      "SEND_WA_REMINDER",
+      "ADJUST_SELLING_PRICE",
+      "STOCK_ADJUSTMENT",
+    ],
+    roleScopeLabel: "Executive Full-Access Co-Pilot",
+    restrictedTopicsNote: "Tidak ada pembatasan data untuk peran Owner.",
+  },
+  ADMIN: {
+    canUseAssistant: true,
+    canSeeCentralCashBalance: true,
+    canSeeNetProfit: false,
+    canSeeOperatingExpenses: true,
+    canSeeCogsAndMargin: true,
+    canSeeCustomerReceivables: true,
+    canSeeSupplierPayables: true,
+    allowedActionTypes: [
+      "CREATE_DRAFT_PO",
+      "CREATE_MULTI_PO",
+      "RECORD_CASH_EXPENSE",
+      "SETTLE_SPECIFIC_AR",
+      "SETTLE_PAYABLE",
+      "SEND_WA_REMINDER",
+      "STOCK_ADJUSTMENT",
+    ],
+    roleScopeLabel: "Cashflow, Settlement & Purchasing Co-Pilot",
+    restrictedTopicsNote:
+      "Laporan Laba Bersih Owner dan perubahan harga jual strategis dibatasi untuk peran Admin.",
+  },
+  MANAGER: {
+    canUseAssistant: true,
+    canSeeCentralCashBalance: false,
+    canSeeNetProfit: false,
+    canSeeOperatingExpenses: false,
+    canSeeCogsAndMargin: true,
+    canSeeCustomerReceivables: true,
+    canSeeSupplierPayables: true,
+    allowedActionTypes: [
+      "CREATE_DRAFT_PO",
+      "CREATE_MULTI_PO",
+      "SEND_WA_REMINDER",
+      "ADJUST_SELLING_PRICE",
+      "STOCK_ADJUSTMENT",
+    ],
+    roleScopeLabel: "Operations, Margin & Inventory Co-Pilot",
+    restrictedTopicsNote:
+      "Saldo Kas Terpusat, Beban Operasional (OPEX), pelunasan kas AR/AP, dan Laba Bersih Owner dibatasi untuk peran Manager.",
+  },
+  STAF: {
+    canUseAssistant: true,
+    canSeeCentralCashBalance: false,
+    canSeeNetProfit: false,
+    canSeeOperatingExpenses: false,
+    canSeeCogsAndMargin: false,
+    canSeeCustomerReceivables: false,
+    canSeeSupplierPayables: false,
+    allowedActionTypes: ["STOCK_ADJUSTMENT"],
+    roleScopeLabel: "Frontline POS & Warehouse SOP Assistant",
+    restrictedTopicsNote:
+      "Seluruh data keuangan (Saldo Kas, Laba Rugi, HPP Modal, Piutang/Utang, dan Beban) dikunci untuk peran Staf.",
   },
 };
 
@@ -379,6 +477,19 @@ export function getPosPermissions(role: UserRole): PosPermissionSet {
 /** Memeriksa apakah peran tertentu diizinkan melakukan aksi spesifik di modul POS & Sales */
 export function canPerformPosAction(role: UserRole, action: PosAction): boolean {
   return POS_ROLE_PERMISSIONS[role][action];
+}
+
+/** Mengambil matriks izin dan batasan data AI Assistant berdasarkan peran */
+export function getAiPermissions(role: UserRole): AiRolePermissions {
+  return AI_ROLE_PERMISSIONS[role];
+}
+
+/** Memeriksa apakah peran tertentu diizinkan mengeksekusi jenis aksi AI tertentu */
+export function canExecuteAiAction(
+  role: UserRole,
+  actionType: AiActionType
+): boolean {
+  return AI_ROLE_PERMISSIONS[role].allowedActionTypes.includes(actionType);
 }
 
 /** Memeriksa apakah peran berhak melihat harga modal (HPP WAC) & valuasi aset */

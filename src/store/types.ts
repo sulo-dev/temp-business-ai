@@ -7,7 +7,6 @@ import type {
   MockSupplier,
   MockUser,
 } from "@/data/initial-mock-data";
-import type { AiProposedAction } from "@/components/ai/AiConfirmationCard";
 
 export type CashPaymentMethod = "Tunai" | "Transfer Bank" | "QRIS";
 export type TransactionPaymentMethod = CashPaymentMethod | "Tempo";
@@ -177,9 +176,139 @@ export interface KpiSummary {
   centralCashBalance: number;
 }
 
+// ============================================================================
+// Tipe Terpadu AI Co-Pilot & Structured Actions (/api/ai/chat & Store)
+// ============================================================================
+
+export type AiActionType =
+  | "RECORD_OPEX"
+  | "RECORD_CASH_EXPENSE"
+  | "SETTLE_RECEIVABLE"
+  | "SETTLE_SPECIFIC_AR"
+  | "SETTLE_PAYABLE"
+  | "DRAFT_RESTOCK_PO"
+  | "CREATE_DRAFT_PO"
+  | "CREATE_MULTI_PO"
+  | "STOCK_OPNAME_ADJUST"
+  | "STOCK_ADJUSTMENT"
+  | "INBOUND_RECEIVING"
+  | "REGISTER_CUSTOMER"
+  | "SEND_WA_REMINDER"
+  | "ADJUST_SELLING_PRICE";
+
+export interface AiDraftPoItem {
+  productId: string;
+  sku?: string;
+  productName: string;
+  unit?: string;
+  currentStock?: number;
+  minStock?: number;
+  quantity: number;
+  unitCost: number;
+}
+
+export interface AiActionPayload {
+  nominal?: number;
+  amount?: number;
+  qty?: number;
+  unitCost?: number;
+  productId?: string;
+  productSku?: string;
+  productName?: string;
+  customerId?: string;
+  customerName?: string;
+  customerPhone?: string;
+  supplierId?: string;
+  supplierName?: string;
+  transactionId?: string;
+  refNumber?: string;
+  dueDate?: string;
+  paymentTerm?: "LUNAS" | "TEMPO";
+  paymentMethod?: TransactionPaymentMethod;
+  category?: string;
+  note?: string;
+  waMessageDraft?: string;
+  currentSellingPrice?: number;
+  recommendedSellingPrice?: number;
+  currentWacCost?: number;
+  physicalStock?: number;
+  poItems?: AiDraftPoItem[];
+}
+
+export interface AiProposedAction {
+  id: string;
+  type: AiActionType;
+  title: string;
+  targetModuleLabel?: string;
+  summary: string;
+  impactFields?: { label: string; value: string }[];
+  allowedRoles?: readonly UserRole[];
+  requiresApproval?: boolean;
+  status?: "PENDING" | "EXECUTED" | "REJECTED" | "DISMISSED";
+  executedRefNumber?: string;
+  payload?: AiActionPayload;
+
+  // Properti opsional tingkat atas (kompatibilitas langsung tanpa nested payload)
+  supplierId?: string;
+  supplierName?: string;
+  productId?: string;
+  productName?: string;
+  quantity?: number;
+  unitCost?: number;
+  poItems?: AiDraftPoItem[];
+  poPaymentTerm?: "LUNAS" | "TEMPO";
+  poPaymentMethod?: TransactionPaymentMethod;
+  poDueDate?: string;
+  expenseCategory?: string;
+  expenseTitle?: string;
+  amount?: number;
+  paymentMethod?: CashPaymentMethod;
+  transactionId?: string;
+  refNumber?: string;
+  partyId?: string;
+  partyName?: string;
+  dueDate?: string;
+  waMessageDraft?: string;
+  productSku?: string;
+  currentSellingPrice?: number;
+  recommendedSellingPrice?: number;
+  currentWacCost?: number;
+  physicalStock?: number;
+  quantityDelta?: number;
+  adjustmentReason?: string;
+}
+
+export interface AiAnalyticsCard {
+  kind: "MARGIN_SIMULATION" | "CRITICAL_STOCK" | "OVERDUE_AR_SUMMARY";
+  title: string;
+  subtitle?: string;
+  metrics: {
+    label: string;
+    value: string;
+    tone?: "navy" | "flame" | "emerald" | "amber";
+  }[];
+  rows?: {
+    id: string;
+    primary: string;
+    secondary: string;
+    badge: string;
+  }[];
+}
+
+export interface AiChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  timestamp: string;
+  roleContext: UserRole;
+  proposedActions?: AiProposedAction[];
+  analyticsCards?: AiAnalyticsCard[];
+}
+
 export interface AiExecutionResult {
   success: boolean;
   message: string;
+  refNumber?: string;
 }
 
 export interface BusinessStoreContextValue {
@@ -195,7 +324,6 @@ export interface BusinessStoreContextValue {
   transactions: ExtendedTransaction[];
   notifications: DerivedNotification[];
   kpiSummary: KpiSummary;
-// src/store/types.ts (di dalam interface BusinessStoreContextValue)
   recordSale: (input: NewSaleInput) => { refNumber: string };
   voidSale: (transactionId: string, reason: string) => void;
   partialReturnSale: (input: PartialReturnSaleInput) => {
